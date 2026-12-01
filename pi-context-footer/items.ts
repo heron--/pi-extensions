@@ -8,6 +8,7 @@ import type { ModelThinkingLevel, Usage } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { basename } from "node:path";
 import { paint } from "../lib/colors.ts";
+import { icon } from "../lib/icons.ts";
 import { paintThinkingLevel } from "../lib/thinking-colors.ts";
 import type { BuiltinItemId, FooterColors, HostnameSettings, LayoutItem, StatusPresentation } from "./config.ts";
 import type { PullRequest } from "./pull-request.ts";
@@ -15,13 +16,21 @@ import type { Repository } from "./repository.ts";
 import { type FooterModules, type ModuleContext, statusText } from "./modules.ts";
 import { clipToWidth } from "./status.ts";
 
-const ICON_MODEL = String.fromCodePoint(0xf068c);
-const ICON_FOLDER = "";
-const ICON_REPO = String.fromCodePoint(0xf0ae3); // nf-md-star_four_points_outline
-const ICON_BRANCH = "";
-const ICON_GAUGE = "";
-const ICON_SESSION = String.fromCodePoint(0xf04f9); // nf-md-tag
-const ICON_HOST = ""; // nf-fa-server
+/** Each icon as a Nerd Font glyph and its one-cell plain fallback (lib/icons.ts). */
+const ICONS = {
+	model: ["\u{f068c}", "▸"],
+	folder: ["\uf115", "/"],
+	repo: ["\u{f0ae3}", "*"], // nf-md-star_four_points_outline
+	branch: ["\uf126", "⎇"],
+	gauge: ["\uf1c0", "▤"],
+	session: ["\u{f04f9}", "#"], // nf-md-tag
+	host: ["\uf233", "@"], // nf-fa-server
+} as const satisfies Record<string, readonly [string, string]>;
+
+function iconFor(name: keyof typeof ICONS): string {
+	const [nerdFont, plain] = ICONS[name];
+	return icon(nerdFont, plain);
+}
 
 const GAUGE_WIDTH = 8;
 const GAUGE_FILLED = "█";
@@ -191,9 +200,9 @@ export function hostnameLabel(settings: HostnameSettings, host: string): string 
  * not the path between.
  */
 function directoryLabel(theme: Theme, colors: FooterColors, cwd: string, repository: Repository | null): string {
-	const folder = (name: string) => paint(theme, colors.directory, `${ICON_FOLDER} ${name}`);
+	const folder = (name: string) => paint(theme, colors.directory, `${iconFor("folder")} ${name}`);
 	if (!repository) return folder(basename(cwd) || cwd);
-	const repo = paint(theme, colors.repo, `${ICON_REPO} ${repository.name}`);
+	const repo = paint(theme, colors.repo, `${iconFor("repo")} ${repository.name}`);
 	return repository.subdir ? `${repo} ${folder(basename(repository.subdir))}` : repo;
 }
 
@@ -202,7 +211,7 @@ function renderBuiltin(id: BuiltinItemId, data: ItemData): string | null {
 	switch (id) {
 		case "model": {
 			const model = ctx.model?.name || ctx.model?.id || "no-model";
-			return paint(theme, colors.model, `${ICON_MODEL} ${model}`);
+			return paint(theme, colors.model, `${iconFor("model")} ${model}`);
 		}
 		case "thinking":
 			if (!ctx.model?.reasoning || !ctx.thinkingLevel) return null;
@@ -215,17 +224,17 @@ function renderBuiltin(id: BuiltinItemId, data: ItemData): string | null {
 			const percent = usage?.percent ?? null;
 			const percentLabel = percent === null ? "?" : `${percent.toFixed(0)}%`;
 			const tone = contextTone(colors.context, percent);
-			return `${paint(theme, tone, ICON_GAUGE)} ${renderGauge(theme, colors.context, percent)} ${paint(theme, colors.context.text, `${percentLabel}/${formatTokens(contextWindow)}`)}`;
+			return `${paint(theme, tone, iconFor("gauge"))} ${renderGauge(theme, colors.context, percent)} ${paint(theme, colors.context.text, `${percentLabel}/${formatTokens(contextWindow)}`)}`;
 		}
 		case "session-name": {
 			const name = ctx.sessionManager.getSessionName();
-			return name ? paint(theme, colors.sessionName, `${ICON_SESSION} ${name}`) : null;
+			return name ? paint(theme, colors.sessionName, `${iconFor("session")} ${name}`) : null;
 		}
 		case "hostname":
 			if (!hostnameShown(data.hostnameSettings, data.hostname)) return null;
-			return paint(theme, colors.hostname, `${ICON_HOST} ${hostnameLabel(data.hostnameSettings, data.hostname)}`);
+			return paint(theme, colors.hostname, `${iconFor("host")} ${hostnameLabel(data.hostnameSettings, data.hostname)}`);
 		case "branch":
-			return data.branch ? paint(theme, colors.branch, `${ICON_BRANCH} ${data.branch}`) : null;
+			return data.branch ? paint(theme, colors.branch, `${iconFor("branch")} ${data.branch}`) : null;
 		case "pull-request": {
 			const pullRequest = data.pullRequest;
 			if (!pullRequest) return null;

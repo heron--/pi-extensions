@@ -10,6 +10,7 @@ import { hostname as osHostname } from "node:os";
 import type { TUI } from "@earendil-works/pi-tui";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { paint as paintInk } from "../lib/colors.ts";
+import { refreshIconsForSession } from "../lib/icons.ts";
 import {
 	groundRow,
 	CORNER_BL as CORNER_BOTTOM_LEFT,
@@ -486,6 +487,7 @@ function contextFooterExtension(pi: ExtensionAPI, runPullRequest: PullRequestRun
 	pi.on("session_start", async (_event, ctx) => {
 		// Nothing is drawn outside the TUI, so the configuration is not read there.
 		if (ctx.mode !== "tui") return;
+		refreshIconsForSession(ctx);
 		await loadConfig(ctx, false);
 		install(ctx);
 	});

@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { sep } from "node:path";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { icon } from "../lib/icons.ts";
 
 interface TextContent {
 	type: string;
@@ -53,6 +54,7 @@ const TOOL_DISPLAY_NAMES: Readonly<Record<string, string>> = {
 /**
  * Nerd Font glyphs beside each display name, so a column of calls scans by
  * shape before text. All from the Font Awesome range every Nerd Font ships.
+ * Plain icons (lib/icons.ts) draw one mark for every tool instead.
  */
 const ICON_DEFAULT = "\uf0ad"; // nf-fa-wrench
 const TOOL_ICONS: Readonly<Record<string, string>> = {
@@ -95,8 +97,11 @@ const TOOL_ICONS: Readonly<Record<string, string>> = {
 	get_session_trajectory: "\uf1da",
 };
 
+/** The one-cell mark every tool takes when plain icons are chosen. */
+export const PLAIN_TOOL_ICON = "›";
+
 export function toolIcon(name: string): string {
-	return TOOL_ICONS[name] ?? (name.startsWith("mcp__") ? TOOL_ICONS.mcp! : ICON_DEFAULT);
+	return icon(TOOL_ICONS[name] ?? (name.startsWith("mcp__") ? TOOL_ICONS.mcp! : ICON_DEFAULT), PLAIN_TOOL_ICON);
 }
 
 const QUIET_COMMAND_PREFIXES = [

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { refreshIcons } from "../lib/icons.ts";
 import {
 	countNonEmptyLines,
 	displayToolName,
@@ -11,7 +14,9 @@ import {
 	previewSlice,
 	sanitizeAnsiForToolOutput,
 	shortenPath,
+	toolIcon,
 } from "./rendering.ts";
+import { toolBoxIcon } from "./tool-box.ts";
 
 test("tool names map to readable house-box labels", () => {
 	assert.equal(displayToolName("read"), "Read File");
@@ -71,4 +76,17 @@ test("home path abbreviation respects the path boundary", () => {
 	assert.equal(shortenPath(homedir()), "~");
 	assert.equal(shortenPath(`${homedir()}/project/file.ts`), "~/project/file.ts");
 	assert.equal(shortenPath(`${homedir()}-other/file.ts`), `${homedir()}-other/file.ts`);
+});
+
+test("plain icons give every tool one mark instead of a Nerd Font glyph", () => {
+	const config = join(mkdtempSync(join(tmpdir(), "tool-output-icons-")), "config.json");
+	writeFileSync(config, JSON.stringify({ icons: "plain" }));
+	try {
+		assert.equal(toolIcon("read"), "\uf15c");
+		refreshIcons(config, {});
+		for (const name of ["read", "bash", "mcp__atlassian", "unknown_tool"]) assert.equal(toolIcon(name), "›", name);
+		assert.equal(toolBoxIcon(), "›");
+	} finally {
+		refreshIcons(join(config, "..", "missing.json"), {});
+	}
 });

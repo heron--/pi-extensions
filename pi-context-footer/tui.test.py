@@ -95,7 +95,7 @@ class Pi:
     """One pi process in a pty, with a pyte screen fed from its output."""
 
     def __init__(self, scratch, width, height=36, layout=None, extra=(), tui_mode="fullscreen", config=None,
-                 subdir=None):
+                 subdir=None, env=None):
         self.width, self.height = width, height
         cwd = scratch / "demo-repo"
         cwd.mkdir()
@@ -136,6 +136,8 @@ class Pi:
             os.chdir(cwd)
             os.environ.update({"PI_CODING_AGENT_DIR": str(agent), "TERM": "xterm-256color",
                                "COLORTERM": "truecolor", "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            os.environ.pop("NERD_FONT", None)
+            os.environ.update(env or {})
             os.execvp("pi", args)
         self.screen = pyte.Screen(width, height)
         self.stream = pyte.Stream(self.screen)
@@ -292,6 +294,41 @@ def repository_directory(scratch, mode):
         return pi
     except BaseException:
         pi.close(OUTPUT, f"repository_directory-{mode}-FAILED")
+        raise
+
+
+# Nerd Font glyphs sit in the Private Use Areas; plain icons never do.
+PRIVATE_USE = re.compile("[\ue000-\uf8ff\U000f0000-\U0010fffd]")
+
+
+@case
+def plain_icons(scratch, mode):
+    """NERD_FONT=0: no Nerd Font glyph in the frame or the write lock's status, at any width."""
+    layout = {"topLeft": ["model", "directory", "session-name"], "topRight": ["context"],
+              "bottomLeft": ["hostname"], "bottomRight": ["branch", "tokens", {"remainingStatuses": True}]}
+    pi = started(Pi(scratch, 120, tui_mode=mode, subdir="core", layout=layout, extra=[WRITE_LOCK],
+                    config={"hostname": {"show": True}}, env={"NERD_FONT": "0"}))
+    try:
+        pi.wait(lambda text: "demo-repo" in text, "the repository name")
+        pi.command("/name notes")
+        pi.command("/write-lock on")
+        pi.wait(lambda text: "write locked" in text, "the write lock's status")
+        top, bottom = pi.frame()
+        assert re.search(r"▸ GPT-4o ── \* demo-repo / core ── # notes", top), top
+        assert "▤ " in top, top
+        assert re.search(r"@ \S", bottom) and "■ write locked" in bottom, bottom
+        for width in [120, 80, 40, 26, 24, 23, 60, 120]:
+            pi.set_size(width)
+            pi.pump(0.6)
+            screen = pi.text()
+            assert not PRIVATE_USE.search(screen), f"a Nerd Font glyph at {width}:\n{screen}"
+            if width >= 24:
+                top, bottom = pi.frame()
+                assert len(top) == width and len(bottom) == width, (width, top, bottom)
+        pi.check_no_errors()
+        return pi
+    except BaseException:
+        pi.close(OUTPUT, f"plain_icons-{mode}-FAILED")
         raise
 
 

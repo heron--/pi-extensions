@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { refreshIcons } from "../lib/icons.ts";
 import writeLockExtension, { writeLockStatusText } from "./index.ts";
 
 const LOCKED = String.fromCodePoint(0xf033e);
@@ -8,6 +12,20 @@ const UNLOCKED = String.fromCodePoint(0xf033f);
 test("the status text carries an icon derived from the state", () => {
 	assert.equal(writeLockStatusText(true), `${LOCKED} write locked`);
 	assert.equal(writeLockStatusText(false), `${UNLOCKED} write unlocked`);
+});
+
+test("plain icons keep Nerd Font glyphs out of the status", () => {
+	const config = join(mkdtempSync(join(tmpdir(), "write-lock-test-")), "config.json");
+	writeFileSync(config, JSON.stringify({ icons: "plain" }));
+	try {
+		refreshIcons(config, {});
+		assert.equal(writeLockStatusText(true), "■ write locked");
+		assert.equal(writeLockStatusText(false), "□ write unlocked");
+		refreshIcons(join(config, "..", "missing.json"), { NERD_FONT: "0" });
+		assert.equal(writeLockStatusText(true), "■ write locked");
+	} finally {
+		refreshIcons(join(config, "..", "missing.json"), {});
+	}
 });
 
 /** A fake pi and session: just what the extension reads and writes. */

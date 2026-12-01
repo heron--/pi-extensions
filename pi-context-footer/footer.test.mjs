@@ -314,3 +314,63 @@ test("token totals count every usage pi records, and tolerate older sessions", a
 	];
 	assert.deepEqual(tokenTotals(entries), { input: 155 + 400 + 7, output: 13 });
 });
+
+/** Nerd Font glyphs live in the Private Use Areas; plain icons never do. */
+const PRIVATE_USE = /[\u{E000}-\u{F8FF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u;
+
+test("plain icons, chosen by config or by NERD_FONT, keep every Nerd Font glyph out of the footer", async () => {
+	const everything = { topLeft: ["model", "thinking", "directory", "session-name"], topRight: ["context"], bottomLeft: ["hostname"], bottomRight: ["branch", "tokens", { remainingStatuses: true }] };
+	const dirs = scratch({ config: { layout: everything, hostname: { show: true } } });
+	const git = (cwd, ...args) => execFileSync("git", args, { cwd, stdio: "ignore" });
+	git(dirs.cwd, "init", "-q");
+	git(dirs.cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init");
+	const nested = join(dirs.cwd, "core");
+	mkdirSync(nested);
+	const iconConfig = join(dirs.agentDir, "pi-icons", "config.json");
+	mkdirSync(join(dirs.agentDir, "pi-icons"));
+
+	const render = async () => {
+		const host = await start({ dirs: { ...dirs, cwd: nested }, sessionName: "notes" });
+		try {
+			assert.ok(await waitFor(() => host.state.renderRequests > 0), "repaints once git answers");
+			return [40, 60, 100, 160].map((width) => host.renderEditor(width).map(plain));
+		} finally {
+			await host.shutdown();
+		}
+	};
+
+	writeFileSync(iconConfig, JSON.stringify({ icons: "nerd-font" }));
+	assert.match((await render()).at(-1).join("\n"), PRIVATE_USE, "Nerd Font glyphs by default");
+
+	writeFileSync(iconConfig, JSON.stringify({ icons: "plain" }));
+	const byConfig = await render();
+	for (const lines of byConfig) assert.doesNotMatch(lines.join("\n"), PRIVATE_USE);
+	const wide = byConfig.at(-1).join("\n");
+	for (const label of ["▸ Synthetic Model", "* demo-repo / core", "# notes", "⎇ feature/demo", "▤ "]) assert.ok(wide.includes(label), label);
+	assert.match(wide, /@ \S/);
+	for (const [index, width] of [40, 60, 100, 160].entries()) {
+		for (const line of byConfig[index]) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+	}
+
+	writeFileSync(iconConfig, JSON.stringify({ icons: "auto" }));
+	process.env.NERD_FONT = "0";
+	try {
+		for (const lines of await render()) assert.doesNotMatch(lines.join("\n"), PRIVATE_USE);
+	} finally {
+		delete process.env.NERD_FONT;
+	}
+});
+
+test("an invalid icon setting warns and falls back to the environment", async () => {
+	const dirs = scratch();
+	mkdirSync(join(dirs.agentDir, "pi-icons"));
+	writeFileSync(join(dirs.agentDir, "pi-icons", "config.json"), JSON.stringify({ icons: "emoji" }));
+	const host = await start({ dirs });
+	try {
+		assert.deepEqual(host.state.notifications.map((n) => n.type), ["warning"]);
+		assert.match(host.state.notifications[0].message, /"icons" must be one of "auto", "nerd-font", "plain"/);
+		assert.match(plain(host.renderEditor(100)[1]), /\u{f068c} Synthetic Model/u);
+	} finally {
+		await host.shutdown();
+	}
+});

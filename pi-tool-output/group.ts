@@ -33,7 +33,7 @@ import { summarizeToolResult } from "./result-summaries.ts";
 import { fileCallComponent, isFileTool } from "./file-view.ts";
 import { displayToolName, extractTextOutput, pluralize, toolIcon } from "./rendering.ts";
 import { summarizeToolCall } from "./summaries.ts";
-import { boxContentWidth, boxInner, boxRows, ICON_TOOL } from "./tool-box.ts";
+import { boxContentWidth, boxInner, boxRows, toolBoxIcon } from "./tool-box.ts";
 
 /** The runtime shape of pi's ToolExecutionComponent this layout reads. Most of it is private in pi's types. */
 export interface GroupMember {
@@ -534,7 +534,7 @@ export interface GroupRender {
 export function groupLabel(members: readonly GroupMember[]): string {
 	const running = members.some((member) => !member.result || member.isPartial);
 	const count = `${members.length} ${pluralize(members.length, "tool")}`;
-	return `${ICON_TOOL} ${running ? "Running" : "Ran"} ${count}`;
+	return `${toolBoxIcon()} ${running ? "Running" : "Ran"} ${count}`;
 }
 
 const groupCache = new WeakMap<GroupMember, { key: unknown[]; render: GroupRender }>();

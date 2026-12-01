@@ -308,6 +308,24 @@ The sheen moves only while `animated` is true, so a caller passes it only while
 it drives repaints every `THINKING_SHEEN_STEP_MS`. `/context-footer animate`
 sets one preference for every extension that shows it.
 
+### `lib/icons.ts`
+
+The extensions draw Nerd Font glyphs, which show as blanks or boxes without a
+Nerd Font. No program can detect the terminal's font, so the choice is
+explicit and shared by every extension:
+
+- `NERD_FONT=0` in the environment chooses plain icons for that machine.
+- `<agent dir>/pi-icons/config.json` holds `{ "icons": "plain" }`,
+  `"nerd-font"`, or `"auto"`, which follows `NERD_FONT`. It overrides the
+  environment.
+
+With neither set, Nerd Font glyphs are drawn. The setting is read at session
+start. Each plain icon is one cell wide, like the glyph it replaces.
+
+```ts
+icon("\u{f0ae3}", "*"); // the glyph, or its fallback when plain icons are chosen
+```
+
 ## Extension settings files
 
 Extensions that persist settings keep them in
