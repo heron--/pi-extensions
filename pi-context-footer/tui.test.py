@@ -621,6 +621,45 @@ def model_picker(scratch, mode):
         raise
 
 
+
+@case
+def published_prices(scratch, mode):
+    """Rates a producer publishes reach the picker's next /model, never as zero, in the configured order."""
+    pi = started(Pi(scratch, 100, extra=[MODEL_PICKER], tui_mode=mode))
+    try:
+        (scratch / "agent" / "pi-pricing").mkdir()
+        (scratch / "agent" / "pi-pricing" / "config.json").write_text(
+            json.dumps({"sources": ["published:fx", "override", "pi", "estimate"]}))
+        pi.command("/reload", 2.0)
+        pi.wait(lambda text: "GPT-4o" in text, "the footer after reload")
+
+        def price_row(width):
+            pi.set_size(width)
+            pi.command("/model", 1.0)
+            text = pi.wait(lambda text: "type to filter" in text, "the custom model picker")
+            row = next((row for row in text.splitlines() if "gpt-4o" in row and "fixture" not in row.lower()[:3]), "")
+            pi.send("\x1b", 0.6)
+            pi.send("\x1b", 0.6)
+            return row
+
+        before = price_row(100)
+        assert "$3/$15" not in before, before
+        pi.command('/fx emit pricing:rates {"name": "fx", "models": {"gpt-4o": {"input": 3, "output": 15}}}')
+        for width in [100, 80]:
+            row = price_row(width)
+            assert "$3/$15" in row and "~$3" not in row, f"{width}: {row}"
+        # Narrower, the picker drops its pricing column rather than squeezing it.
+        assert "$0" not in price_row(60)
+        pi.command('/fx emit pricing:rates {"name": "fx", "models": null}')
+        after = price_row(100)
+        assert after == before and "$0" not in after, (before, after)
+        pi.check_no_errors()
+        return pi
+    except BaseException:
+        pi.close(OUTPUT, f"published_prices-{mode}-FAILED")
+        raise
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path)

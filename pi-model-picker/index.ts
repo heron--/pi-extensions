@@ -48,7 +48,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { formatPricing, getPricing, refreshPricingOverridesForSession } from "../lib/pricing.ts";
+import { formatPricing, getPricing, listenForPublishedPricing, refreshPricingOverridesForSession } from "../lib/pricing.ts";
 import {
 	loadThinkingAnimatePreference,
 	paintThinkingLevel,
@@ -1411,6 +1411,8 @@ function interceptModelCommand(pi: ExtensionAPI, ctx: ExtensionContext): void {
 }
 
 export default function modelPickerExtension(pi: ExtensionAPI): void {
+	// Rates other extensions publish; the picker only reads them when it renders.
+	listenForPublishedPricing(pi.events);
 	// No pi.registerCommand("model-picker", ...) here: interceptModelCommand
 	// below already gives us /model itself (see its own comment for why that's
 	// the only way to get that exact name — pi refuses to let an extension

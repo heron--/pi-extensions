@@ -177,6 +177,9 @@ formatPricing(p);                       // "$3/$15" | "~$3/$15" | null
 ```
 
 - `source: "override"` — from your pricing overrides file. Rendered plain.
+- `source: "published"` — rates another extension published (see
+  [published rates](#published-rates)). Rendered plain; `publishedBy` names the
+  producer.
 - `source: "pi"` — pi's own figure. Rendered plain: `$3/$15`.
 - `source: "estimate"` — from the dataset. Rendered with `~`: `~$3/$15`.
 - `null` — genuinely unknown. Callers decide what to show; don't substitute 0.
@@ -221,6 +224,35 @@ directory. The overrides file maps model ids to USD per million tokens:
   `/resume`, `/reload`, launch).
 
 `pi-model-picker` prices through this module, so it honors the overrides.
+
+#### Source order
+
+The same config can choose which sources are used and in what order. Each rate
+comes from the first listed source that has it; a source left out is not used:
+
+```json
+{ "sources": ["published:<name>", "override", "pi", "estimate"] }
+```
+
+Without `sources` the order is `["override", "pi", "estimate"]`. An invalid
+order warns at session start and the default order is used.
+
+#### Published rates
+
+An extension that acquires prices at runtime (a session cost package, say)
+publishes them on pi's event bus, at session start or later:
+
+```ts
+pi.events.emit("pricing:rates", { name: "<name>", models: { "claude-opus-5-5": { input: 4, output: 20 } } });
+```
+
+Keys and fields follow the overrides file. Each message replaces what was
+published under that name, and `models: null` withdraws it, when the producer's
+data is unavailable. The rates are used only where the owner's `sources` names
+`published:<name>`, and a model with no published rate falls to the next listed
+source, never to zero. The producer owns fetching, freshness, and failure
+wording; this module only stores what is published, and the picker reads it
+each time `/model` opens.
 
 Estimates match on model id against **public list prices**, so they ignore
 gateway contracts, negotiated rates, cache/batch pricing, and anything
