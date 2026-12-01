@@ -30,7 +30,7 @@ function clipLine(line: string, units: number): string {
 	return line.slice(0, end);
 }
 
-function wrapRows(text: string, width: number): string[] {
+function wrapRows(text: string, width: number): readonly string[] {
 	return text ? new Text(text, 0, 0).render(width) : [""];
 }
 

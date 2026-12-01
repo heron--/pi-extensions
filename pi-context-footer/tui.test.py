@@ -95,7 +95,7 @@ class Pi:
     """One pi process in a pty, with a pyte screen fed from its output."""
 
     def __init__(self, scratch, width, height=36, layout=None, extra=(), tui_mode="fullscreen", config=None,
-                 subdir=None):
+                 subdir=None, env=None):
         self.width, self.height = width, height
         cwd = scratch / "demo-repo"
         cwd.mkdir()
@@ -136,6 +136,8 @@ class Pi:
             os.chdir(cwd)
             os.environ.update({"PI_CODING_AGENT_DIR": str(agent), "TERM": "xterm-256color",
                                "COLORTERM": "truecolor", "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+            os.environ.pop("NERD_FONT", None)
+            os.environ.update(env or {})
             os.execvp("pi", args)
         self.screen = pyte.Screen(width, height)
         self.stream = pyte.Stream(self.screen)
@@ -292,6 +294,41 @@ def repository_directory(scratch, mode):
         return pi
     except BaseException:
         pi.close(OUTPUT, f"repository_directory-{mode}-FAILED")
+        raise
+
+
+# Nerd Font glyphs sit in the Private Use Areas; plain icons never do.
+PRIVATE_USE = re.compile("[\ue000-\uf8ff\U000f0000-\U0010fffd]")
+
+
+@case
+def plain_icons(scratch, mode):
+    """NERD_FONT=0: no Nerd Font glyph in the frame or the write lock's status, at any width."""
+    layout = {"topLeft": ["model", "directory", "session-name"], "topRight": ["context"],
+              "bottomLeft": ["hostname"], "bottomRight": ["branch", "tokens", {"remainingStatuses": True}]}
+    pi = started(Pi(scratch, 120, tui_mode=mode, subdir="core", layout=layout, extra=[WRITE_LOCK],
+                    config={"hostname": {"show": True}}, env={"NERD_FONT": "0"}))
+    try:
+        pi.wait(lambda text: "demo-repo" in text, "the repository name")
+        pi.command("/name notes")
+        pi.command("/write-lock on")
+        pi.wait(lambda text: "write locked" in text, "the write lock's status")
+        top, bottom = pi.frame()
+        assert re.search(r"▸ GPT-4o ── \* demo-repo / core ── # notes", top), top
+        assert "▤ " in top, top
+        assert re.search(r"@ \S", bottom) and "■ write locked" in bottom, bottom
+        for width in [120, 80, 40, 26, 24, 23, 60, 120]:
+            pi.set_size(width)
+            pi.pump(0.6)
+            screen = pi.text()
+            assert not PRIVATE_USE.search(screen), f"a Nerd Font glyph at {width}:\n{screen}"
+            if width >= 24:
+                top, bottom = pi.frame()
+                assert len(top) == width and len(bottom) == width, (width, top, bottom)
+        pi.check_no_errors()
+        return pi
+    except BaseException:
+        pi.close(OUTPUT, f"plain_icons-{mode}-FAILED")
         raise
 
 
@@ -581,6 +618,45 @@ def model_picker(scratch, mode):
         return pi
     except BaseException:
         pi.close(OUTPUT, f"model_picker-{mode}-FAILED")
+        raise
+
+
+
+@case
+def published_prices(scratch, mode):
+    """Rates a producer publishes reach the picker's next /model, never as zero, in the configured order."""
+    pi = started(Pi(scratch, 100, extra=[MODEL_PICKER], tui_mode=mode))
+    try:
+        (scratch / "agent" / "pi-pricing").mkdir()
+        (scratch / "agent" / "pi-pricing" / "config.json").write_text(
+            json.dumps({"sources": ["published:fx", "override", "pi", "estimate"]}))
+        pi.command("/reload", 2.0)
+        pi.wait(lambda text: "GPT-4o" in text, "the footer after reload")
+
+        def price_row(width):
+            pi.set_size(width)
+            pi.command("/model", 1.0)
+            text = pi.wait(lambda text: "type to filter" in text, "the custom model picker")
+            row = next((row for row in text.splitlines() if "gpt-4o" in row and "fixture" not in row.lower()[:3]), "")
+            pi.send("\x1b", 0.6)
+            pi.send("\x1b", 0.6)
+            return row
+
+        before = price_row(100)
+        assert "$3/$15" not in before, before
+        pi.command('/fx emit pricing:rates {"name": "fx", "models": {"gpt-4o": {"input": 3, "output": 15}}}')
+        for width in [100, 80]:
+            row = price_row(width)
+            assert "$3/$15" in row and "~$3" not in row, f"{width}: {row}"
+        # Narrower, the picker drops its pricing column rather than squeezing it.
+        assert "$0" not in price_row(60)
+        pi.command('/fx emit pricing:rates {"name": "fx", "models": null}')
+        after = price_row(100)
+        assert after == before and "$0" not in after, (before, after)
+        pi.check_no_errors()
+        return pi
+    except BaseException:
+        pi.close(OUTPUT, f"published_prices-{mode}-FAILED")
         raise
 
 

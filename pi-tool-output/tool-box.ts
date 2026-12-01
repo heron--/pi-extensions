@@ -3,9 +3,14 @@ import type { Component } from "@earendil-works/pi-tui";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { CORNER_BL, CORNER_BR, CORNER_TL, CORNER_TR, groundRow, labelRuleRow, railRow } from "../lib/box.ts";
 import { paint } from "../lib/colors.ts";
+import { icon } from "../lib/icons.ts";
 import { TOOL_OUTPUT_BG, TOOL_OUTPUT_COLORS } from "./colors.ts";
+import { PLAIN_TOOL_ICON } from "./rendering.ts";
 
-export const ICON_TOOL = "\uf0ad"; // nf-fa-wrench
+/** The wrench every tool box is labelled with: nf-fa-wrench, or the plain mark. */
+export function toolBoxIcon(): string {
+	return icon("\uf0ad", PLAIN_TOOL_ICON);
+}
 const PAD_X = 1;
 const FRAME_WIDTH = 2;
 /** Inner width of a house box drawn at `width`: the rails and their padding are paid for here. */
@@ -48,7 +53,7 @@ export function boxRows(
 	theme: Theme,
 	width: number,
 	label: string,
-	body: string[],
+	body: readonly string[],
 	options: { includeTop: boolean; close: boolean },
 ): string[] {
 	const w = Math.max(0, Math.floor(width));
@@ -90,7 +95,7 @@ export function boxRows(
 	return rows;
 }
 
-function renderInner(component: Component, width: number): string[] {
+function renderInner(component: Component, width: number): readonly string[] {
 	return component.render(boxContentWidth(width));
 }
 
@@ -101,7 +106,7 @@ function cachedBoxComponent(
 	includeTop: boolean,
 	close: () => boolean,
 ): Component {
-	let cached: { width: number; close: boolean; body: string[]; rows: string[] } | undefined;
+	let cached: { width: number; close: boolean; body: readonly string[]; rows: string[] } | undefined;
 	const box: Component = {
 		render(width: number): string[] {
 			const shouldClose = close();
@@ -133,7 +138,7 @@ export function toolCallBox(
 	context: RenderContextState,
 ): Component {
 	const state = houseBoxState(context);
-	return cachedBoxComponent(argsComponent, theme, `${ICON_TOOL} ${displayName}`, true, () => !state.resultAttached);
+	return cachedBoxComponent(argsComponent, theme, `${toolBoxIcon()} ${displayName}`, true, () => !state.resultAttached);
 }
 
 export function toolResultBox(

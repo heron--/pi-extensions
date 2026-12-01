@@ -88,8 +88,10 @@ pass a `signal` with a timeout: a courtesy feature must never hang a session.
 
 ## Pull requests and automated review
 
-Automated review agents only start once a pull request is marked ready for
-review; a draft gets no review. When polling for review status, check the emoji
+Open a pull request as ready for review once it is ready for the owner or an
+automated reviewer to look at, which is the usual case; keep it a draft only
+while it is not. Automated review agents only start once a pull request is
+marked ready for review; a draft gets no review. When polling for review status, check the emoji
 reactions on the PR description as well as comments: a reviewer with nothing to
 report may only react there.
 

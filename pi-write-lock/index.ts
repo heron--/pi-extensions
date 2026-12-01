@@ -1,17 +1,18 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { icon, refreshIconsForSession } from "../lib/icons.ts";
 
 const STATE_ENTRY_TYPE = "write-lock-state";
 const STATUS_ID = "write-lock";
 const BUILTIN_WRITE_TOOLS = new Set(["edit", "write"]);
-const ICON_LOCKED = String.fromCodePoint(0xf033e); // nf-md-lock
-const ICON_UNLOCKED = String.fromCodePoint(0xf033f); // nf-md-lock_open
+const ICON_LOCKED = ["\u{f033e}", "■"] as const; // nf-md-lock
+const ICON_UNLOCKED = ["\u{f033f}", "□"] as const; // nf-md-lock_open
 
 /**
  * The status text for a lock state, icon included. The icon follows the
  * boolean, never the wording, so a footer can show this text as published.
  */
 export function writeLockStatusText(locked: boolean): string {
-	return locked ? `${ICON_LOCKED} write locked` : `${ICON_UNLOCKED} write unlocked`;
+	return locked ? `${icon(...ICON_LOCKED)} write locked` : `${icon(...ICON_UNLOCKED)} write unlocked`;
 }
 
 interface WriteLockState {
@@ -224,6 +225,7 @@ export default function writeLockExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		refreshIconsForSession(ctx);
 		restoreFromBranch(ctx);
 	});
 

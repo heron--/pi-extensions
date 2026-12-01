@@ -211,8 +211,9 @@ a 30-second timeout. Provider authentication and headers are resolved by pi.
 ```
 
 The style is read at render time, so changing it redraws recap entries already
-in the transcript. Markers default to Nerd Font's filled and hollow circles and
-can be replaced with `/recap icons`.
+in the transcript. Markers default to Nerd Font's filled and hollow circles, or
+`●` and `○` with [plain icons](../README.md#libiconsts), and can be replaced
+with `/recap icons`.
 
 ## Usage
 

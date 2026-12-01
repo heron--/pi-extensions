@@ -25,6 +25,7 @@
 import { getAgentDir, UserMessageComponent, type Theme } from "@earendil-works/pi-coding-agent";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { icon, refreshIconsForSession } from "../lib/icons.ts";
 import {
 	CORNER_BL,
 	CORNER_BR,
@@ -40,7 +41,7 @@ import {
  * U+EDEA in Nerd Fonts v3's remapped FA range: verified present in the
  * terminal font's cmap and single-cell with visibleWidth().
  */
-const ICON_USER = "\uedea";
+const ICON_USER = ["\uedea", "»"] as const;
 const LABEL_USER = "User";
 /** Below this the box cannot hold a rule plus its label: pi's native message. */
 const MIN_BOX_WIDTH = 12;
@@ -55,8 +56,8 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
  * path and for restoring on shutdown.
  */
 interface PatchedUserMessagePrototype {
-	render: (width: number) => string[];
-	__userMessageOriginalRender?: (width: number) => string[];
+	render: (width: number) => readonly string[];
+	__userMessageOriginalRender?: (width: number) => readonly string[];
 	__userMessagePatchedBy?: symbol;
 }
 
@@ -114,7 +115,7 @@ function saveEnabledPreference(value: boolean): boolean {
  * already carries pi's userMessageBg. Rails attach with no gutter — the
  * native body has one column of air inside its background already.
  */
-function renderBoxed(this: UserMessageComponent, originalRender: (width: number) => string[], width: number): string[] {
+function renderBoxed(this: UserMessageComponent, originalRender: (width: number) => readonly string[], width: number): readonly string[] {
 	const w = Math.max(0, Math.floor(width));
 	if (!enabled || w < MIN_BOX_WIDTH) return originalRender.call(this, w);
 	// The theme is what styles the box; without it (before session_start) the
@@ -130,7 +131,7 @@ function renderBoxed(this: UserMessageComponent, originalRender: (width: number)
 	const rule = (text: string) => theme!.fg("accent", text);
 	// Two spaces: the crow's glyph has tighter bearings than the recap's
 	// supplementary-plane markers, and one space reads as a collision.
-	const label = theme.bold(theme.fg("accent", `${ICON_USER}  ${LABEL_USER}`));
+	const label = theme.bold(theme.fg("accent", `${icon(...ICON_USER)}  ${LABEL_USER}`));
 	// The whole box sits on the same ground as its content (groundRow keeps it
 	// across the full resets pi's markdown and the OSC markers emit), so the
 	// rules and rails read as part of the box, not stickers on a strip.
@@ -176,7 +177,7 @@ function patch(): void {
 		prototype.__userMessageOriginalRender = prototype.render;
 	}
 	const originalRender = prototype.__userMessageOriginalRender;
-	const wrapper = function (this: UserMessageComponent, width: number): string[] {
+	const wrapper = function (this: UserMessageComponent, width: number): readonly string[] {
 		return renderBoxed.call(this, originalRender, width);
 	};
 	installedWrapper = wrapper;
@@ -185,7 +186,7 @@ function patch(): void {
 }
 
 /** The wrapper currently installed on the prototype, so unpatch can recognize it. */
-let installedWrapper: ((width: number) => string[]) | undefined;
+let installedWrapper: ((width: number) => readonly string[]) | undefined;
 
 function unpatch(): void {
 	const prototype = UserMessageComponent.prototype as PatchedUserMessagePrototype;
@@ -211,6 +212,7 @@ const PATCH_OWNER = Symbol("pi-user-message");
 export default function userMessageExtension(pi: import("@earendil-works/pi-coding-agent").ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
+		refreshIconsForSession(ctx);
 		enabled = loadEnabledPreference();
 		theme = ctx.ui.theme;
 		patch();

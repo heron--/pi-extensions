@@ -28,6 +28,7 @@ import {
 	type ToolOutputConfig,
 } from "./config.ts";
 import { type Ink, paint } from "../lib/colors.ts";
+import { refreshIconsForSession } from "../lib/icons.ts";
 import { loadToolOutputColors, TOOL_OUTPUT_COLORS, useToolOutputColors } from "./colors.ts";
 import {
 	countNonEmptyLines,
@@ -735,6 +736,7 @@ export default function toolOutputExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", (_event, ctx) => {
+		refreshIconsForSession(ctx);
 		if (loaded.error) ctx.ui.notify(loaded.error, "warning");
 		if (loaded.problems.length > 0) ctx.ui.notify(`tool-output config: ${loaded.problems.join("; ")}.`, "warning");
 		if (config.enabled && ctx.mode === "tui") {
