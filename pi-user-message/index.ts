@@ -55,8 +55,8 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
  * path and for restoring on shutdown.
  */
 interface PatchedUserMessagePrototype {
-	render: (width: number) => string[];
-	__userMessageOriginalRender?: (width: number) => string[];
+	render: (width: number) => readonly string[];
+	__userMessageOriginalRender?: (width: number) => readonly string[];
 	__userMessagePatchedBy?: symbol;
 }
 
@@ -114,7 +114,7 @@ function saveEnabledPreference(value: boolean): boolean {
  * already carries pi's userMessageBg. Rails attach with no gutter — the
  * native body has one column of air inside its background already.
  */
-function renderBoxed(this: UserMessageComponent, originalRender: (width: number) => string[], width: number): string[] {
+function renderBoxed(this: UserMessageComponent, originalRender: (width: number) => readonly string[], width: number): readonly string[] {
 	const w = Math.max(0, Math.floor(width));
 	if (!enabled || w < MIN_BOX_WIDTH) return originalRender.call(this, w);
 	// The theme is what styles the box; without it (before session_start) the
@@ -176,7 +176,7 @@ function patch(): void {
 		prototype.__userMessageOriginalRender = prototype.render;
 	}
 	const originalRender = prototype.__userMessageOriginalRender;
-	const wrapper = function (this: UserMessageComponent, width: number): string[] {
+	const wrapper = function (this: UserMessageComponent, width: number): readonly string[] {
 		return renderBoxed.call(this, originalRender, width);
 	};
 	installedWrapper = wrapper;
@@ -185,7 +185,7 @@ function patch(): void {
 }
 
 /** The wrapper currently installed on the prototype, so unpatch can recognize it. */
-let installedWrapper: ((width: number) => string[]) | undefined;
+let installedWrapper: ((width: number) => readonly string[]) | undefined;
 
 function unpatch(): void {
 	const prototype = UserMessageComponent.prototype as PatchedUserMessagePrototype;

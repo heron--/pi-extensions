@@ -461,7 +461,7 @@ const expandedCache = new WeakMap<GroupMember, { key: unknown[]; rows: string[] 
 
 function expandedRows(member: GroupMember, width: number, theme: Theme, diff: DiffViewOptions): string[] {
 	const inner = Math.max(1, width - INDENT.length);
-	const rendered: string[][] = [];
+	const rendered: (readonly string[])[] = [];
 	for (const component of expandedComponents(member, theme, diff)) {
 		try {
 			rendered.push(component.render(inner));

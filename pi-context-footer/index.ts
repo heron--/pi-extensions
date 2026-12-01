@@ -113,14 +113,14 @@ function scrollNotice(theme: Theme, colors: FooterColors, line: string): ShownIt
  * Returns the rows and the ids of the items that survived the width.
  */
 function frameEditor(
-	baseRender: (width: number) => string[],
+	baseRender: (width: number) => readonly string[],
 	width: number,
 	theme: Theme,
 	colors: FooterColors,
 	paint: Paint,
 	padding: Padding,
 	regions: Regions,
-): { lines: string[]; visible: Set<string> } {
+): { lines: readonly string[]; visible: Set<string> } {
 	const visible = new Set<string>();
 	const innerWidth = width - FRAME_WIDTH - GUTTER_X * 2;
 	const lines = baseRender(innerWidth);
@@ -363,7 +363,7 @@ function contextFooterExtension(pi: ExtensionAPI, runPullRequest: PullRequestRun
 				: new CustomEditor(tui, editorTheme, keybindings);
 			const baseRender = editor.render.bind(editor);
 
-			editor.render = (width: number): string[] => {
+			editor.render = (width: number) => {
 				// Too narrow for a rule plus a label: leave pi's own rows alone.
 				if (!enabled || width < MIN_FRAMED_WIDTH) {
 					syncSheenTicker(false);

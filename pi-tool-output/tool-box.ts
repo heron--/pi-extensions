@@ -48,7 +48,7 @@ export function boxRows(
 	theme: Theme,
 	width: number,
 	label: string,
-	body: string[],
+	body: readonly string[],
 	options: { includeTop: boolean; close: boolean },
 ): string[] {
 	const w = Math.max(0, Math.floor(width));
@@ -90,7 +90,7 @@ export function boxRows(
 	return rows;
 }
 
-function renderInner(component: Component, width: number): string[] {
+function renderInner(component: Component, width: number): readonly string[] {
 	return component.render(boxContentWidth(width));
 }
 
@@ -101,7 +101,7 @@ function cachedBoxComponent(
 	includeTop: boolean,
 	close: () => boolean,
 ): Component {
-	let cached: { width: number; close: boolean; body: string[]; rows: string[] } | undefined;
+	let cached: { width: number; close: boolean; body: readonly string[]; rows: string[] } | undefined;
 	const box: Component = {
 		render(width: number): string[] {
 			const shouldClose = close();

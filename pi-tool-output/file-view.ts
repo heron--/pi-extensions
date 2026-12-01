@@ -78,7 +78,7 @@ export function fileCallComponent(call: FileCall, theme: Theme, options: DiffVie
  * grouped layout skip rebuilding an unchanged box on every frame.
  */
 function stack(parts: readonly Component[]): Component {
-	let cached: { width: number; blocks: string[][]; rows: string[] } | undefined;
+	let cached: { width: number; blocks: (readonly string[])[]; rows: string[] } | undefined;
 	return {
 		render(width: number): string[] {
 			const blocks = parts.map((part) => part.render(width));
