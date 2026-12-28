@@ -13,6 +13,7 @@ import {
 import {
 	describeEvent,
 	describePrState,
+	detectBranchOrPrChangeCommand,
 	detectPrCommand,
 	extractPrFromCommandResult,
 	formatAutoSubscribeNote,
@@ -31,9 +32,12 @@ export const STATE_ENTRY_TYPE = "pr-watch-state";
 
 interface PrWatchSessionState {
 	urls: string[];
+	fallbackUrls?: string[];
 }
 
 const ICON_WATCH = ["\u{f407}", "●"] as const; // nf-oct-git_pull_request
+const LINK_OPEN = "\x1b]8;;";
+const LINK_CLOSE = "\x1b]8;;\x07";
 const MIN_BOX_WIDTH = 20;
 const PAD_X = 1;
 
@@ -44,15 +48,54 @@ export interface PrEventMessageDetails {
 	stoppedReason?: string;
 }
 
+/** Wrap `label` in an OSC 8 terminal hyperlink pointing at `pr.url`. */
+export function formatPrLink(pr: PullRequestRef, label: string): string {
+	return `${LINK_OPEN}${pr.url}\x07${label}${LINK_CLOSE}`;
+}
+
 /**
- * Footer status text for the active watches, icon included, or undefined when
- * no pull requests are watched.
+ * Footer status text for active watches and link-only fallback PRs, with OSC 8
+ * hyperlinks pointing at each PR, or undefined when no PRs are tracked.
+ *
+ * Active watches render as `<icon> watching #N`; PRs without an Event Streams
+ * subscription (no account access, outside auto-watch scope, or current-branch
+ * fallback) render as just `#N`.
  */
-export function prWatchStatusText(watches: readonly WatchedPrInfo[]): string | undefined {
-	if (watches.length === 0) return undefined;
-	const glyph = icon(...ICON_WATCH);
-	if (watches.length === 1) return `${glyph} watching #${watches[0].pr.number}`;
-	return `${glyph} watching ${watches.length} PRs`;
+export function prWatchStatusText(
+	watches: readonly WatchedPrInfo[],
+	fallbackPrs: readonly PullRequestRef[] = [],
+): string | undefined {
+	const watchedKeys = new Set(watches.map((entry) => entry.pr.url.toLowerCase()));
+	const uniqueFallbacks: PullRequestRef[] = [];
+	const seenFallback = new Set<string>();
+	for (const pr of fallbackPrs) {
+		const key = pr.url.toLowerCase();
+		if (watchedKeys.has(key) || seenFallback.has(key)) continue;
+		seenFallback.add(key);
+		uniqueFallbacks.push(pr);
+	}
+
+	const parts: string[] = [];
+
+	if (watches.length === 1) {
+		const glyph = icon(...ICON_WATCH);
+		parts.push(formatPrLink(watches[0].pr, `${glyph} watching #${watches[0].pr.number}`));
+	} else if (watches.length > 1) {
+		const glyph = icon(...ICON_WATCH);
+		const shown = watches.length <= 3 ? watches : watches.slice(0, 2);
+		const links = shown.map((entry) => formatPrLink(entry.pr, `#${entry.pr.number}`)).join(" ");
+		const extra = watches.length > shown.length ? ` +${watches.length - shown.length}` : "";
+		parts.push(`${glyph} watching ${links}${extra}`);
+	}
+
+	if (uniqueFallbacks.length > 0) {
+		const shown = uniqueFallbacks.length <= 3 ? uniqueFallbacks : uniqueFallbacks.slice(0, 2);
+		const links = shown.map((pr) => formatPrLink(pr, `#${pr.number}`)).join(" ");
+		const extra = uniqueFallbacks.length > shown.length ? ` +${uniqueFallbacks.length - shown.length}` : "";
+		parts.push(`${links}${extra}`);
+	}
+
+	return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
 /** Render one PR event notification card inside the transcript box language. */
@@ -207,21 +250,26 @@ export function extractWatchesFromBranch(
 	entries: readonly unknown[],
 	cwd: string,
 	config: Pick<PrWatchConfig, "autoWatch" | "owners" | "paths">,
-): { source: "state" | "history" | "none"; prs: PullRequestRef[] } {
+): { source: "state" | "history" | "none"; prs: PullRequestRef[]; fallbackPrs: PullRequestRef[] } {
 	let hasExplicitState = false;
 	let savedUrls: string[] = [];
+	let savedFallbackUrls: string[] = [];
 	const bashCommands = new Map<string, string>();
 	const discovered = new Map<string, PullRequestRef>();
+	const discoveredFallback = new Map<string, PullRequestRef>();
 
 	for (const rawEntry of entries) {
 		if (!rawEntry || typeof rawEntry !== "object") continue;
 		const entry = rawEntry as Record<string, unknown>;
 
 		if (entry.type === "custom" && entry.customType === STATE_ENTRY_TYPE) {
-			const data = entry.data as { urls?: unknown } | undefined;
+			const data = entry.data as { urls?: unknown; fallbackUrls?: unknown } | undefined;
 			if (data && Array.isArray(data.urls)) {
 				hasExplicitState = true;
 				savedUrls = data.urls.filter((item): item is string => typeof item === "string");
+				savedFallbackUrls = Array.isArray(data.fallbackUrls)
+					? data.fallbackUrls.filter((item): item is string => typeof item === "string")
+					: [];
 			}
 			continue;
 		}
@@ -248,31 +296,46 @@ export function extractWatchesFromBranch(
 			const kind = detectPrCommand(command);
 			if (!kind) continue;
 			const pr = extractPrFromCommandResult(kind, extractTextContent(message.content), command);
-			if (pr && matchesAutoWatchScope(pr, cwd, config)) {
+			if (!pr) continue;
+			if (config.autoWatch && matchesAutoWatchScope(pr, cwd, config)) {
 				discovered.set(pr.url.toLowerCase(), pr);
+			} else {
+				discoveredFallback.set(pr.url.toLowerCase(), pr);
 			}
 		}
 	}
 
-	if (hasExplicitState) {
-		const prs: PullRequestRef[] = [];
+	const parseUnique = (urls: string[]): PullRequestRef[] => {
+		const out: PullRequestRef[] = [];
 		const seen = new Set<string>();
-		for (const url of savedUrls) {
+		for (const url of urls) {
 			const parsed = parsePullRequestUrl(url);
 			if (!parsed) continue;
 			const key = parsed.url.toLowerCase();
 			if (seen.has(key)) continue;
 			seen.add(key);
-			prs.push(parsed);
+			out.push(parsed);
 		}
-		return { source: "state", prs };
+		return out;
+	};
+
+	if (hasExplicitState) {
+		return {
+			source: "state",
+			prs: parseUnique(savedUrls),
+			fallbackPrs: parseUnique(savedFallbackUrls),
+		};
 	}
 
-	if (config.autoWatch && discovered.size > 0) {
-		return { source: "history", prs: [...discovered.values()] };
+	if (discovered.size > 0 || discoveredFallback.size > 0) {
+		return {
+			source: "history",
+			prs: [...discovered.values()],
+			fallbackPrs: [...discoveredFallback.values()],
+		};
 	}
 
-	return { source: "none", prs: [] };
+	return { source: "none", prs: [], fallbackPrs: [] };
 }
 
 export interface CreatePrWatchOptions {
@@ -286,19 +349,34 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 		let latestCtx: ExtensionContext | null = null;
 		let lastConfigProblem: string | null = null;
 		let restoreGeneration = 0;
+		let branchLookupGeneration = 0;
 		/** URLs subscribed automatically from `gh pr create`/`ready` so startup errors wake the model. */
 		const autoSubscribed = new Set<string>();
+		/** Opened/requested PRs displayed as `#N` link-only (no Event Streams access or outside auto-watch scope). */
+		const fallbackPrs = new Map<string, PullRequestRef>();
+		/** Open PR for the current working directory's git branch, if any. */
+		let branchPr: PullRequestRef | null = null;
+
+		function visibleFallbacks(): PullRequestRef[] {
+			const list = [...fallbackPrs.values()];
+			if (branchPr) list.push(branchPr);
+			return list;
+		}
 
 		function updateStatus(ctx: ExtensionContext | null = latestCtx): void {
 			if (!ctx) return;
-			const text = prWatchStatusText(manager.list());
-			ctx.ui.setStatus(STATUS_ID, text ? ctx.ui.theme.fg("accent", text) : undefined);
+			const text = prWatchStatusText(manager.list(), visibleFallbacks());
+			ctx.ui.setStatus(STATUS_ID, text ? ctx.ui.theme.fg("mdLink", text) : undefined);
 		}
 
 		function persistState(): void {
-			pi.appendEntry<PrWatchSessionState>(STATE_ENTRY_TYPE, {
+			const state: PrWatchSessionState = {
 				urls: manager.list().map((entry) => entry.pr.url),
-			});
+			};
+			if (fallbackPrs.size > 0) {
+				state.fallbackUrls = [...fallbackPrs.values()].map((pr) => pr.url);
+			}
+			pi.appendEntry<PrWatchSessionState>(STATE_ENTRY_TYPE, state);
 		}
 
 		function notify(message: string, type: "info" | "warning" | "error" = "info", ctx: ExtensionContext | null = latestCtx): void {
@@ -314,34 +392,59 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			lastConfigProblem = loaded.problem;
 		}
 
+		function refreshBranchPr(ctx: ExtensionContext): void {
+			const myGen = ++branchLookupGeneration;
+			const cwd = ctx.cwd;
+			const snapshotConfig = config;
+			void manager.lookupBranchPr(cwd, snapshotConfig).then((found) => {
+				if (myGen !== branchLookupGeneration) return;
+				branchPr = found;
+				updateStatus();
+			});
+		}
+
 		async function restoreFromBranch(ctx: ExtensionContext): Promise<void> {
 			const myGen = ++restoreGeneration;
 			autoSubscribed.clear();
+			fallbackPrs.clear();
+			branchPr = null;
 			manager.stopAll();
 			updateStatus(ctx);
 
 			const entries = ctx.sessionManager?.getBranch?.() ?? [];
-			const { source, prs } = extractWatchesFromBranch(entries, ctx.cwd, config);
-			if (prs.length === 0) return;
+			const { source, prs, fallbackPrs: savedFallbacks } = extractWatchesFromBranch(entries, ctx.cwd, config);
+			if (prs.length === 0 && savedFallbacks.length === 0) return;
 
-			const checks = await Promise.all(
-				prs.map(async (pr) => ({ pr, open: await manager.checkPrOpen(pr, config) })),
-			);
+			const [watchChecks, fallbackChecks] = await Promise.all([
+				Promise.all(prs.map(async (pr) => ({ pr, open: await manager.checkPrOpen(pr, config) }))),
+				Promise.all(savedFallbacks.map(async (pr) => ({ pr, open: await manager.checkPrOpen(pr, config) }))),
+			]);
 			if (myGen !== restoreGeneration) return;
 
 			let pruned = false;
-			let startedAny = false;
-			for (const { pr, open } of checks) {
+			let restoredAny = false;
+			for (const { pr, open } of watchChecks) {
 				if (!open) {
 					pruned = true;
 					continue;
 				}
 				if (manager.watch(pr, config) === "started") {
-					startedAny = true;
+					restoredAny = true;
 				}
 			}
+			for (const { pr, open } of fallbackChecks) {
+				if (!open) {
+					pruned = true;
+					continue;
+				}
+				if (!manager.isWatching(pr.url)) {
+					fallbackPrs.set(pr.url.toLowerCase(), pr);
+					restoredAny = true;
+				}
+			}
+			updateStatus(ctx);
 
-			if ((source === "history" && startedAny) || (source === "state" && pruned)) {
+			if ((source === "history" && restoredAny) || (source === "state" && pruned)) {
 				persistState();
 			}
 		}
@@ -353,7 +456,11 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				},
 				onEventBatch(pr, events, meta) {
 					if (meta.stoppedReason) {
-						autoSubscribed.delete(pr.url.toLowerCase());
+						const key = pr.url.toLowerCase();
+						autoSubscribed.delete(key);
+						fallbackPrs.delete(key);
+						if (branchPr && branchPr.url.toLowerCase() === key) branchPr = null;
+						updateStatus();
 						persistState();
 					}
 					const content = formatEventBatchMessage(pr, events, meta);
@@ -387,10 +494,17 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 					persistState();
 					notify(`Stopped watching ${pr.short} after timeout (${timeout}). Use /watch-pr to resume.`, "info");
 				},
-				onError(pr, message) {
-					const wasAuto = autoSubscribed.delete(pr.url.toLowerCase());
+				onError(pr, message, meta) {
+					const key = pr.url.toLowerCase();
+					const wasAuto = autoSubscribed.delete(key);
+					fallbackPrs.set(key, pr);
+					updateStatus();
 					persistState();
-					notify(`PR watch stopped for ${pr.short}: ${message}`, "warning");
+					if (meta.noAccess) {
+						notify(`GitHub Event Streams unavailable for ${pr.short} — showing #${pr.number} link only.`, "info");
+					} else {
+						notify(`PR watch stopped for ${pr.short}: ${message}`, "warning");
+					}
 					pi.sendMessage(
 						{
 							customType: CUSTOM_MESSAGE_TYPE,
@@ -426,18 +540,23 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			latestCtx = ctx;
 			refreshIconsForSession(ctx);
 			reloadConfig(ctx);
+			refreshBranchPr(ctx);
 			await restoreFromBranch(ctx);
 		});
 
 		pi.on("session_tree", async (_event, ctx) => {
 			latestCtx = ctx;
 			reloadConfig(ctx);
+			refreshBranchPr(ctx);
 			await restoreFromBranch(ctx);
 		});
 
 		pi.on("session_shutdown", async () => {
 			restoreGeneration++;
+			branchLookupGeneration++;
 			autoSubscribed.clear();
+			fallbackPrs.clear();
+			branchPr = null;
 			manager.stopAll();
 			updateStatus();
 			latestCtx = null;
@@ -445,19 +564,34 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 
 		pi.on("tool_result", async (event, ctx) => {
 			latestCtx = ctx;
-			if (event.isError || !config.autoWatch) return undefined;
+			if (event.isError) return undefined;
 			if (baseToolName(event.toolName) !== "bash") return undefined;
 
 			const command = extractBashCommand(event.input);
 			if (!command) return undefined;
+
+			if (detectBranchOrPrChangeCommand(command)) {
+				refreshBranchPr(ctx);
+			}
+
 			const kind = detectPrCommand(command);
 			if (!kind) return undefined;
 
 			const outputText = extractTextContent(event.content);
 			const pr = extractPrFromCommandResult(kind, outputText, command);
 			if (!pr) return undefined;
-			if (!matchesAutoWatchScope(pr, ctx.cwd, config)) return undefined;
 
+			if (!config.autoWatch || !matchesAutoWatchScope(pr, ctx.cwd, config)) {
+				const key = pr.url.toLowerCase();
+				if (!manager.isWatching(pr.url) && !fallbackPrs.has(key)) {
+					fallbackPrs.set(key, pr);
+					updateStatus(ctx);
+					persistState();
+				}
+				return undefined;
+			}
+
+			fallbackPrs.delete(pr.url.toLowerCase());
 			const started = manager.watch(pr, config);
 			if (started !== "started") return undefined;
 
@@ -483,14 +617,22 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 
 				if (trimmed === "list" || trimmed === "status") {
 					const active = manager.list();
-					if (active.length === 0) {
+					const linksOnly = visibleFallbacks().filter((pr) => !manager.isWatching(pr.url));
+					if (active.length === 0 && linksOnly.length === 0) {
 						notify("Not watching any pull requests.", "info", ctx);
 						return;
 					}
-					const summary = active
-						.map((entry) => `${entry.pr.short} (${entry.attached ? "listening" : "connecting"})`)
-						.join(", ");
-					notify(`Watching: ${summary}`, "info", ctx);
+					const parts: string[] = [];
+					if (active.length > 0) {
+						const summary = active
+							.map((entry) => `${entry.pr.short} (${entry.attached ? "listening" : "connecting"})`)
+							.join(", ");
+						parts.push(`Watching: ${summary}`);
+					}
+					if (linksOnly.length > 0) {
+						parts.push(`Link only: ${linksOnly.map((pr) => pr.short).join(", ")}`);
+					}
+					notify(parts.join(" | "), "info", ctx);
 					return;
 				}
 
@@ -506,6 +648,7 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 					return;
 				}
 
+				fallbackPrs.delete(pr.url.toLowerCase());
 				const result = manager.watch(pr, config);
 				if (result === "already-watching") {
 					notify(`Already watching ${pr.short}.`, "info", ctx);
@@ -540,7 +683,7 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				const trimmed = args.trim();
 				const active = manager.list();
 
-				if (active.length === 0) {
+				if (active.length === 0 && fallbackPrs.size === 0) {
 					notify("Not watching any pull requests.", "info", ctx);
 					return;
 				}
@@ -548,6 +691,8 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				if (trimmed.toLowerCase() === "all") {
 					const stopped = manager.stopAll();
 					autoSubscribed.clear();
+					fallbackPrs.clear();
+					updateStatus(ctx);
 					persistState();
 					notify(`Stopped watching ${stopped.length} pull request${stopped.length === 1 ? "" : "s"}.`, "info", ctx);
 					return;
@@ -563,6 +708,13 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 						}
 						return;
 					}
+					if (active.length === 0 && fallbackPrs.size > 0) {
+						fallbackPrs.clear();
+						updateStatus(ctx);
+						persistState();
+						notify("Cleared fallback PR links.", "info", ctx);
+						return;
+					}
 					const names = active.map((entry) => entry.pr.short).join(", ");
 					notify(`Multiple PRs watched (${names}). Run /unwatch-pr <owner/repo#number|all>.`, "info", ctx);
 					return;
@@ -571,6 +723,8 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				const stopped = manager.unwatch(trimmed);
 				if (stopped) {
 					autoSubscribed.delete(stopped.url.toLowerCase());
+					fallbackPrs.delete(stopped.url.toLowerCase());
+					updateStatus(ctx);
 					persistState();
 					notify(`Stopped watching ${stopped.short}.`, "info", ctx);
 				} else {

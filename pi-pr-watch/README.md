@@ -22,7 +22,12 @@ Requires GitHub CLI **2.105.0** or later (`gh event listen`) and an account with
 
 ## Footer status
 
-Active watches publish the `pr-watch` status key (for example `● watching #42` or `● watching 2 PRs`). In `pi-context-footer`, select it with `{ "status": "pr-watch", "color": "accent" }`.
+Tracked pull requests publish the `pr-watch` status key in `mdLink` blue with clickable OSC 8 links to each pull request:
+
+- Active Event Streams watches render as `● watching #42` (or `● watching #42 #43` when watching multiple).
+- Pull requests without an Event Streams subscription — because the account lacks Event Streams access, the repo is outside `owners`/`paths` auto-watch scope, or an open PR already exists on the current branch — fall back to just `#42` (linked to the PR).
+
+In `pi-context-footer`, select it with `{ "status": "pr-watch", "color": "mdLink" }` (which can replace the built-in `"pull-request"` item).
 
 ## Configuration
 

@@ -39,6 +39,7 @@ import {
 	STATUS_ID,
 	createPrWatchExtension,
 	extractWatchesFromBranch,
+	formatPrLink,
 	prWatchStatusText,
 	renderPrEventCard,
 } from "./index.ts";
@@ -317,7 +318,7 @@ test("auto-subscribes on gh pr create in scope, passes per-owner GH_TOKEN, and i
 	await h.emit("session_start");
 	assert.equal(h.statuses.get(STATUS_ID), undefined);
 
-	// Out-of-scope org PR should be ignored completely.
+	// Out-of-scope org PR does not spawn a listener, and falls back to a linked #N status.
 	const outOfScope = await h.emit("tool_result", {
 		toolName: "bash",
 		isError: false,
@@ -326,6 +327,8 @@ test("auto-subscribes on gh pr create in scope, passes per-owner GH_TOKEN, and i
 	});
 	assert.equal(outOfScope, undefined);
 	assert.equal(h.spawned.length, 0);
+	const workPr = makePullRequestRef("work-org", "app", 99);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(workPr, "#99")}`);
 
 	// In-scope PR triggers auto-subscribe and appends a note to the tool result.
 	const inScope = await h.emit("tool_result", {
@@ -337,7 +340,11 @@ test("auto-subscribes on gh pr create in scope, passes per-owner GH_TOKEN, and i
 	assert.ok(inScope);
 	assert.equal(inScope.content.length, 2);
 	assert.match(inScope.content[1].text, /\[pi-pr-watch\] Subscribed to GitHub Event Stream/);
-	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching #42`);
+	const alicePr = makePullRequestRef("alice", "demo", 42);
+	assert.equal(
+		h.statuses.get(STATUS_ID),
+		`<mdLink>${formatPrLink(alicePr, `${PR_ICON} watching #42`)} ${formatPrLink(workPr, "#99")}`,
+	);
 
 	await flushMicrotasks();
 	assert.deepEqual(h.tokenRequests, ["alice-personal"]);
@@ -394,7 +401,8 @@ test("state.changed keeps watching when open, stops automatically when merged", 
 	assert.equal(h.sentMessages.length, 1);
 	assert.match(h.sentMessages[0].message.content, /Current PR state: open \(ready\)/);
 	assert.equal(h.spawned[0].child.killed.length, 0);
-	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching #12`);
+	const pr12 = makePullRequestRef("alice", "demo", 12);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr12, `${PR_ICON} watching #12`)}`);
 
 	// Merging stops the watch and terminates the child process.
 	prState = { state: "closed", merged: true, draft: false };
@@ -427,8 +435,21 @@ test("timeout exit code 8 and missing event subcommand report clear notification
 	h.spawned[1].child.stderr.write('unknown command "event" for "gh"\n');
 	h.spawned[1].child.close(1);
 	await flushMicrotasks();
-	assert.equal(h.notifications.at(-1).type, "warning");
-	assert.match(h.notifications.at(-1).message, /gh >= 2\.105\.0/);
+	// Lack of Event Streams support falls back to linked #6 in mdLink blue.
+	const pr6 = makePullRequestRef("alice", "demo", 6);
+	assert.equal(h.notifications.at(-1).type, "info");
+	assert.match(h.notifications.at(-1).message, /unavailable.*#6 link only/i);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr6, "#6")}`);
+	assert.match(h.sentMessages.at(-1).message.content, /gh >= 2\.105\.0/);
+
+	// 403 account without Event Streams access also falls back to linked #N.
+	await h.command("watch-pr", "https://github.com/alice/demo/pull/7");
+	await flushMicrotasks();
+	h.spawned[2].child.stderr.write("HTTP 403: Resource not accessible by integration (event subscriptions not enabled)\n");
+	h.spawned[2].child.close(1);
+	await flushMicrotasks();
+	const pr7 = makePullRequestRef("alice", "demo", 7);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr6, "#6")} ${formatPrLink(pr7, "#7")}`);
 });
 
 test("cancelling while resolving GH_TOKEN prevents spawning a stray listener", async (t) => {
@@ -465,7 +486,12 @@ test("manual commands, completions, status count, and session replacement cleanu
 	await h.command("watch-pr", "");
 	await h.command("watch-pr", "https://github.com/alice/other/pull/22");
 	await flushMicrotasks();
-	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching 2 PRs`);
+	const pr21 = makePullRequestRef("alice", "demo", 21);
+	const pr22 = makePullRequestRef("alice", "other", 22);
+	assert.equal(
+		h.statuses.get(STATUS_ID),
+		`<mdLink>${PR_ICON} watching ${formatPrLink(pr21, "#21")} ${formatPrLink(pr22, "#22")}`,
+	);
 
 	const completions = h.commands.get("unwatch-pr").getArgumentCompletions("alice/other");
 	assert.deepEqual(completions.map((item) => item.value), ["alice/other#22"]);
@@ -475,7 +501,7 @@ test("manual commands, completions, status count, and session replacement cleanu
 	assert.match(h.notifications.at(-1).message, /alice\/other#22/);
 
 	await h.command("unwatch-pr", "alice/demo#21");
-	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching #22`);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr22, `${PR_ICON} watching #22`)}`);
 
 	// Switching to a fresh session branch clears the previous session's watches.
 	h.branchEntries.length = 0;
@@ -511,7 +537,8 @@ test("watches persist across reload/resume and prune already-closed PRs", async 
 	await h.emit("session_start", { reason: "reload" });
 	await flushMicrotasks();
 	assert.equal(h.spawned.length, 3);
-	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching #10`);
+	const pr10 = makePullRequestRef("alice", "demo", 10);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr10, `${PR_ICON} watching #10`)}`);
 
 	// Explicit /unwatch-pr persists an empty list so a subsequent reload stays unwatched.
 	await h.command("unwatch-pr", "all");
@@ -570,9 +597,42 @@ test("session_start recovers open in-scope PRs from prior branch bash history wh
 	await h.emit("session_start", { reason: "reload" });
 	await flushMicrotasks();
 	assert.equal(h.spawned.length, 1);
-	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching #76`);
+	const pr76 = makePullRequestRef("alice", "demo", 76);
+	const pr99 = makePullRequestRef("other-org", "app", 99);
+	assert.equal(
+		h.statuses.get(STATUS_ID),
+		`<mdLink>${formatPrLink(pr76, `${PR_ICON} watching #76`)} ${formatPrLink(pr99, "#99")}`,
+	);
 	const stateEntries = h.branchEntries.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
 	assert.deepEqual(stateEntries.at(-1).data.urls, ["https://github.com/alice/demo/pull/76"]);
+	assert.deepEqual(stateEntries.at(-1).data.fallbackUrls, ["https://github.com/other-org/app/pull/99"]);
+});
+
+test("branch PR lookup shows a linked #N fallback when not actively watching", async (t) => {
+	const repoDir = mkdtempSync(join(tmpdir(), "pi-pr-watch-git-"));
+	mkdirSync(join(repoDir, ".git"));
+	t.after(() => rmSync(repoDir, { recursive: true, force: true }));
+
+	const branchPr = makePullRequestRef("alice", "demo", 88);
+	const h = createHarness({
+		cwd: repoDir,
+		deps: {
+			lookupPrUrl: async () => branchPr,
+		},
+	});
+	t.after(h.cleanup);
+
+	await h.emit("session_start", { reason: "startup" });
+	await flushMicrotasks();
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(branchPr, "#88")}`);
+
+	// Promoting to an active watch deduplicates the branch PR so #88 appears once.
+	await h.command("watch-pr", branchPr.url);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(branchPr, `${PR_ICON} watching #88`)}`);
+
+	// Unwatching drops back to the linked #88 branch PR.
+	await h.command("unwatch-pr", "#88");
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(branchPr, "#88")}`);
 });
 
 test("auto-subscribed startup failures wake the agent and in-flight flushes after stopAll are dropped", async (t) => {
@@ -638,7 +698,8 @@ test("plain icon mode keeps Nerd Font glyphs out of status text", (t) => {
 	const iconCfg = join(dir, "config.json");
 	writeFileSync(iconCfg, JSON.stringify({ icons: "plain" }));
 	refreshIcons(iconCfg, {});
-	assert.equal(prWatchStatusText(sample), "● watching #42");
+	assert.equal(prWatchStatusText(sample), formatPrLink(sample[0].pr, "● watching #42"));
+	assert.equal(prWatchStatusText([], [sample[0].pr]), formatPrLink(sample[0].pr, "#42"));
 });
 
 test("PR event card fits every terminal width without overflowing", () => {

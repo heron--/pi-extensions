@@ -9,9 +9,10 @@
 import { execFile, spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import type { Readable } from "node:stream";
-import { resolveGhUser, type PrWatchConfig } from "./config.ts";
+import { findMainRepoRoot, resolveGhUser, type PrWatchConfig } from "./config.ts";
 import {
 	EVENT_STATE_CHANGED,
+	isNoAccessError,
 	parseCloudEventLine,
 	parsePullRequestUrl,
 	shouldWakeForEvent,
@@ -52,11 +53,18 @@ export interface EventBatchMeta {
 	stoppedReason?: string;
 }
 
+export interface WatchErrorMeta {
+	/** True when the error indicates Event Streams is unavailable for this account/repo. */
+	noAccess: boolean;
+	/** True if the stream had attached before failing. */
+	attached: boolean;
+}
+
 export interface WatcherCallbacks {
 	onEventBatch(pr: PullRequestRef, events: PullRequestEvent[], meta: EventBatchMeta): void;
 	onQuietEvent?(pr: PullRequestRef, event: PullRequestEvent): void;
 	onTimeout?(pr: PullRequestRef, timeout: string): void;
-	onError?(pr: PullRequestRef, message: string): void;
+	onError?(pr: PullRequestRef, message: string, meta: WatchErrorMeta): void;
 	onEnded?(pr: PullRequestRef): void;
 	onChange?(): void;
 }
@@ -147,12 +155,16 @@ function defaultFetchPrState(apiUrl: string, env: NodeJS.ProcessEnv): Promise<Pu
 function defaultLookupPrUrl(cwd: string, selector: string | undefined, env: NodeJS.ProcessEnv): Promise<PullRequestRef | null> {
 	const args = ["pr", "view"];
 	if (selector) args.push(selector);
-	args.push("--json", "url");
+	args.push("--json", "url,state");
 	return new Promise((resolvePromise) => {
 		execFile("gh", args, { cwd, env, timeout: GH_HELPER_TIMEOUT_MS }, (error, stdout) => {
 			if (error) return resolvePromise(null);
 			try {
-				const parsed = JSON.parse(stdout) as { url?: unknown };
+				const parsed = JSON.parse(stdout) as { url?: unknown; state?: unknown };
+				// Automatic branch lookup (no explicit selector) skips closed/merged PRs.
+				if (!selector && typeof parsed.state === "string" && parsed.state.toUpperCase() !== "OPEN") {
+					return resolvePromise(null);
+				}
 				if (typeof parsed.url === "string") return resolvePromise(parsePullRequestUrl(parsed.url));
 			} catch {
 				// Ignore malformed JSON from gh.
@@ -249,6 +261,12 @@ export class PrWatchManager {
 		if (resolved || !ghUser) return resolved;
 		// Retry with default gh auth if the configured ghUser didn't own this repo.
 		return this.lookupPrUrl(cwd, cleanedSelector || undefined, { ...process.env });
+	}
+
+	/** Look up an open PR for the current branch when `cwd` is inside a git repo. */
+	async lookupBranchPr(cwd: string, config: PrWatchConfig): Promise<PullRequestRef | null> {
+		if (!findMainRepoRoot(cwd)) return null;
+		return this.resolvePr(cwd, undefined, config);
 	}
 
 	/**
@@ -386,7 +404,7 @@ export class PrWatchManager {
 				this.active.delete(watch.key);
 				this.callbacks.onChange?.();
 				const message = error instanceof Error ? error.message : String(error);
-				this.callbacks.onError?.(watch.pr, message);
+				this.callbacks.onError?.(watch.pr, message, { noAccess: isNoAccessError(message), attached: false });
 				return;
 			}
 		}
@@ -402,7 +420,10 @@ export class PrWatchManager {
 			this.active.delete(watch.key);
 			this.callbacks.onChange?.();
 			const message = error instanceof Error ? error.message : String(error);
-			this.callbacks.onError?.(watch.pr, `Failed to start gh event listen: ${message}`);
+			this.callbacks.onError?.(watch.pr, `Failed to start gh event listen: ${message}`, {
+				noAccess: isNoAccessError(message),
+				attached: false,
+			});
 			return;
 		}
 
@@ -441,7 +462,11 @@ export class PrWatchManager {
 				this.callbacks.onChange?.();
 			}
 			watch.child = null;
-			this.callbacks.onError?.(watch.pr, `gh event listen failed: ${error.message}`);
+			const message = `gh event listen failed: ${error.message}`;
+			this.callbacks.onError?.(watch.pr, message, {
+				noAccess: isNoAccessError(message),
+				attached: watch.attached,
+			});
 		});
 
 		child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
@@ -463,7 +488,11 @@ export class PrWatchManager {
 			} else if (code === 0) {
 				this.callbacks.onEnded?.(watch.pr);
 			} else {
-				this.callbacks.onError?.(watch.pr, summarizeStderr(watch.stderrLines, code, signal));
+				const message = summarizeStderr(watch.stderrLines, code, signal);
+				this.callbacks.onError?.(watch.pr, message, {
+					noAccess: isNoAccessError(message),
+					attached: watch.attached,
+				});
 			}
 		});
 	}

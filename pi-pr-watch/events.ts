@@ -216,6 +216,8 @@ function stripShellQuotesAndComments(command: string): string {
 const PR_COMMAND_PREFIX = `(?:^|[;&|(\\n]|\\$\\()\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)|(?:env|command)\\s+)*gh\\s+pr\\s+`;
 const PR_CREATE_RE = new RegExp(`${PR_COMMAND_PREFIX}create\\b`);
 const PR_READY_RE = new RegExp(`${PR_COMMAND_PREFIX}ready\\b`);
+const BRANCH_OR_PR_CHANGE_RE =
+	/(?:^|[;&|(\n]|\$\()\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)|(?:env|command)\s+)*(?:git\s+(?:checkout|switch)\b|gh\s+pr\s+(?:checkout|close|merge)\b)/;
 
 /** Identify whether a shell command invokes `gh pr create` or `gh pr ready`. */
 export function detectPrCommand(command: string): "create" | "ready" | null {
@@ -223,6 +225,19 @@ export function detectPrCommand(command: string): "create" | "ready" | null {
 	if (PR_CREATE_RE.test(stripped)) return "create";
 	if (PR_READY_RE.test(stripped)) return "ready";
 	return null;
+}
+
+/** Identify whether a shell command may have changed the active branch or PR state. */
+export function detectBranchOrPrChangeCommand(command: string): boolean {
+	return BRANCH_OR_PR_CHANGE_RE.test(stripShellQuotesAndComments(command));
+}
+
+const NO_ACCESS_ERROR_RE =
+	/\b(?:401|403|404|422)\b|forbidden|unauthorized|not enabled|no access|not accessible|permission|unknown command\s+"event"|only available for pull requests on github\.com|event subscriptions|not available|not supported/i;
+
+/** Whether an error from `gh event listen` indicates Event Streams access is unavailable. */
+export function isNoAccessError(message: string): boolean {
+	return NO_ACCESS_ERROR_RE.test(message);
 }
 
 /** Parse one newline-delimited JSON CloudEvent from `gh event listen` stdout. */
