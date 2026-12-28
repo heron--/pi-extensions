@@ -160,6 +160,8 @@ interface ActiveWatch {
 	/** True when we observed `!botApprovedClean` on the current head (so a new 👍 is a fresh transition). */
 	reviewMonitorSawUnapproved: boolean;
 	reviewMonitorExpectSoon: boolean;
+	/** Incremented on `head.changed` so in-flight snapshot fetches from a superseded head are discarded. */
+	reviewCycle: number;
 	reviewSubmittedHeads: Set<string>;
 	cleanReviewAnnouncedHeads: Set<string>;
 }
@@ -625,6 +627,7 @@ export class PrWatchManager {
 			reviewMonitorSawRunning: false,
 			reviewMonitorSawUnapproved: false,
 			reviewMonitorExpectSoon: false,
+			reviewCycle: 0,
 			reviewSubmittedHeads: new Set(),
 			cleanReviewAnnouncedHeads: new Set(),
 		};
@@ -725,11 +728,18 @@ export class PrWatchManager {
 
 	private async runReviewMonitorTick(watch: ActiveWatch, scheduleNext: () => void): Promise<void> {
 		const gen = this.generation;
+		const cycle = watch.reviewCycle;
 		if (watch.cancelled || watch.terminal || this.active.get(watch.key) !== watch) return;
 		watch.reviewMonitorAttempts++;
 
 		const snapshot = await this.getPrSnapshot(watch.pr, watch.env);
-		if (watch.cancelled || watch.terminal || this.generation !== gen || this.active.get(watch.key) !== watch) {
+		if (
+			watch.cancelled ||
+			watch.terminal ||
+			this.generation !== gen ||
+			watch.reviewCycle !== cycle ||
+			this.active.get(watch.key) !== watch
+		) {
 			return;
 		}
 		if (!snapshot) {
@@ -797,9 +807,18 @@ export class PrWatchManager {
 
 	private async refreshSnapshotQuietly(watch: ActiveWatch, opts: { expectReviewSoon?: boolean } = {}): Promise<void> {
 		const gen = this.generation;
+		const cycle = watch.reviewCycle;
 		if (watch.cancelled || watch.terminal) return;
 		const snapshot = await this.getPrSnapshot(watch.pr, watch.env);
-		if (watch.cancelled || watch.terminal || this.generation !== gen || this.active.get(watch.key) !== watch) return;
+		if (
+			watch.cancelled ||
+			watch.terminal ||
+			this.generation !== gen ||
+			watch.reviewCycle !== cycle ||
+			this.active.get(watch.key) !== watch
+		) {
+			return;
+		}
 		if (!snapshot) return;
 
 		watch.snapshot = snapshot;
@@ -963,8 +982,9 @@ export class PrWatchManager {
 		}
 
 		if (event.type === EVENT_HEAD_CHANGED) {
-			// New commits pushed: start a fresh review cycle so prior head reactions
-			// cannot satisfy the new head's review check.
+			// New commits pushed: bump reviewCycle to invalidate any in-flight snapshot
+			// fetch from the previous head and start a fresh review monitor cycle.
+			watch.reviewCycle++;
 			watch.reviewMonitorSawRunning = false;
 			watch.reviewMonitorSawUnapproved = false;
 			this.stopReviewMonitor(watch);
@@ -998,6 +1018,7 @@ export class PrWatchManager {
 			watch.flushTimer = null;
 		}
 		const gen = this.generation;
+		const cycle = watch.reviewCycle;
 		if (watch.cancelled || watch.pendingEvents.length === 0) return;
 
 		const rawBatch = watch.pendingEvents.splice(0, watch.pendingEvents.length);
@@ -1011,7 +1032,7 @@ export class PrWatchManager {
 		]);
 		if (watch.cancelled || this.generation !== gen) return;
 
-		if (prState) {
+		if (prState && watch.reviewCycle === cycle) {
 			watch.snapshot = prState;
 			this.callbacks.onChange?.();
 		}

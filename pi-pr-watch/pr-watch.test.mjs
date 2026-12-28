@@ -1250,6 +1250,71 @@ test("reaction-only approval appearing between probes wakes even when the eyes p
 	await h.emit("session_shutdown");
 });
 
+test("in-flight snapshot checks from a previous head are discarded after head.changed", async (t) => {
+	let resolveStaleTick;
+	let call = 0;
+	const h = createHarness({
+		config: {
+			owners: ["alice"],
+			reviewCheckIntervalMs: 50,
+			reviewCheckMaxAttempts: 5,
+		},
+		deps: {
+			fetchPrSnapshot: async () => {
+				call++;
+				if (call === 1) {
+					return { state: "open", merged: false, draft: false, headRefOid: "sha-A", reviewInProgress: true, botApprovedClean: false };
+				}
+				if (call === 2) {
+					// Slow in-flight monitor tick for sha-A; head.changed will arrive before this resolves.
+					return new Promise((resolve) => {
+						resolveStaleTick = resolve;
+					});
+				}
+				return {
+					state: "open",
+					merged: false,
+					draft: false,
+					mergeStateStatus: "CLEAN",
+					headRefOid: "sha-B",
+					reviewInProgress: call === 3,
+					botApprovedClean: call >= 4,
+					botCommentApprovedClean: false,
+				};
+			},
+		},
+	});
+	t.after(h.cleanup);
+
+	await h.emit("session_start", { reason: "startup" });
+	await h.command("watch-pr", "https://github.com/alice/demo/pull/90");
+	// Wait until call #2 (sha-A monitor tick) is in flight.
+	await new Promise((resolve) => setTimeout(resolve, 75));
+	assert.equal(typeof resolveStaleTick, "function");
+
+	// Push sha-B while sha-A's snapshot fetch is still pending, then resolve sha-A as clean.
+	h.spawned[0].child.emitEvent({ id: "head-B", type: EVENT_HEAD_CHANGED, data: {} });
+	await flushMicrotasks();
+	resolveStaleTick({
+		state: "open",
+		merged: false,
+		draft: false,
+		mergeStateStatus: "CLEAN",
+		headRefOid: "sha-A",
+		reviewInProgress: false,
+		botApprovedClean: true,
+		botCommentApprovedClean: true,
+	});
+	await flushMicrotasks();
+	// Stale sha-A completion must be ignored; sha-B's own clean completion fires on the next tick.
+	assert.equal(h.sentMessages.length, 0);
+
+	await new Promise((resolve) => setTimeout(resolve, 75));
+	assert.equal(h.sentMessages.length, 1);
+	assert.equal(h.sentMessages[0].message.details.prState.headRefOid, "sha-B");
+	await h.emit("session_shutdown");
+});
+
 test("PR event card fits every terminal width without overflowing", () => {
 	const theme = testTheme();
 	const cases = [
