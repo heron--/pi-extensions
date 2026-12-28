@@ -262,9 +262,16 @@ async function defaultFetchEventDetail(event: PullRequestEvent, env: NodeJS.Proc
 			ghApiJson(["api", `${event.apiUrl.replace(/\/+$/, "")}/comments`], env),
 		]);
 		if (!reviewRaw || typeof reviewRaw !== "object" || Array.isArray(reviewRaw)) return undefined;
-		const review = reviewRaw as { user?: { login?: unknown }; state?: unknown; body?: unknown; html_url?: unknown };
+		const review = reviewRaw as {
+			user?: { login?: unknown };
+			state?: unknown;
+			commit_id?: unknown;
+			body?: unknown;
+			html_url?: unknown;
+		};
+		const commentsLoaded = Array.isArray(commentsRaw);
 		const comments: ReviewInlineComment[] = [];
-		if (Array.isArray(commentsRaw)) {
+		if (commentsLoaded) {
 			for (const item of commentsRaw.slice(0, MAX_INLINE_COMMENTS)) {
 				if (!item || typeof item !== "object") continue;
 				const c = item as { path?: unknown; line?: unknown; original_line?: unknown; user?: { login?: unknown }; body?: unknown };
@@ -282,9 +289,11 @@ async function defaultFetchEventDetail(event: PullRequestEvent, env: NodeJS.Proc
 			kind: "review",
 			author: typeof review.user?.login === "string" ? review.user.login : undefined,
 			state: typeof review.state === "string" ? review.state : undefined,
+			commitId: typeof review.commit_id === "string" && review.commit_id ? review.commit_id : undefined,
 			body: typeof review.body === "string" && review.body.trim() ? truncateText(review.body, MAX_COMMENT_BODY_CHARS) : undefined,
 			htmlUrl: typeof review.html_url === "string" ? review.html_url : undefined,
 			comments,
+			commentsUnavailable: !commentsLoaded,
 		};
 	}
 
@@ -738,7 +747,7 @@ export class PrWatchManager {
 		}
 		if (snapshot.reviewInProgress) {
 			this.armReviewMonitor(watch, { sawRunning: true });
-		} else if (opts.expectReviewSoon && !snapshot.draft) {
+		} else if (opts.expectReviewSoon && !snapshot.draft && !snapshot.botApprovedClean) {
 			this.armReviewMonitor(watch, { expectSoon: true });
 		}
 	}
@@ -794,7 +803,9 @@ export class PrWatchManager {
 		child.stderr?.setEncoding("utf8");
 
 		// Fetch initial snapshot for the footer state badge without blocking stream startup.
-		void this.refreshSnapshotQuietly(watch);
+		// Arm optimistic review checks for newly watched ready PRs so reaction-only bots
+		// that add 👀 shortly after creation/attach are still detected.
+		void this.refreshSnapshotQuietly(watch, { expectReviewSoon: true });
 
 		child.stdout?.on("data", (chunk: string | Buffer) => {
 			if (watch.cancelled || watch.terminal) return;
@@ -975,12 +986,18 @@ export class PrWatchManager {
 				if (this.isConfirmedSelfAuthor(watch, author) && this.consumeAgentAction("review", watch.pr.number)) {
 					continue;
 				}
-				// Only an automated reviewer's submission concludes the bot-review monitor;
-				// an unrelated human review must not suppress a bot's later reaction sign-off.
+				// Only an automated reviewer's submission for the current head concludes
+				// the bot-review monitor; unrelated human reviews or late reviews of an
+				// earlier commit must not suppress a clean sign-off for the current head.
 				if (isBotAuthor(author)) {
-					watch.reviewSubmittedHeads.add(prState?.headRefOid ?? "__head__");
-					watch.reviewMonitorSawRunning = false;
-					this.stopReviewMonitor(watch);
+					const reviewedCommit = event.detail?.kind === "review" ? event.detail.commitId : undefined;
+					const currentHead = prState?.headRefOid;
+					const targetCommit = reviewedCommit ?? currentHead ?? "__head__";
+					watch.reviewSubmittedHeads.add(targetCommit);
+					if (!currentHead || !reviewedCommit || reviewedCommit === currentHead) {
+						watch.reviewMonitorSawRunning = false;
+						this.stopReviewMonitor(watch);
+					}
 				}
 			} else if (event.type === EVENT_STATE_CHANGED) {
 				if (!isClosedOrMerged && this.consumeAgentAction("state", watch.pr.number)) {

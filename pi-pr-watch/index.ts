@@ -14,9 +14,8 @@ import {
 	describeEvent,
 	describePrState,
 	detectBranchOrPrChangeCommand,
-	detectPrActionCommand,
+	detectPrActionCommands,
 	detectPrCommand,
-	extractActionPrNumber,
 	extractPrFromCommandResult,
 	formatAutoSubscribeNote,
 	formatCleanReviewMessage,
@@ -654,9 +653,8 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				refreshBranchPr(ctx);
 			}
 
-			const actionKind = detectPrActionCommand(command);
-			if (actionKind) {
-				manager.recordAgentAction(actionKind, extractActionPrNumber(command));
+			for (const action of detectPrActionCommands(command)) {
+				manager.recordAgentAction(action.kind, action.prNumber);
 			}
 
 			const kind = detectPrCommand(command);

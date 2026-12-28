@@ -48,9 +48,12 @@ export type EventDetail =
 			kind: "review";
 			author?: string;
 			state?: string;
+			commitId?: string;
 			body?: string;
 			htmlUrl?: string;
 			comments: ReviewInlineComment[];
+			/** True when fetching `${api_url}/comments` failed or timed out. */
+			commentsUnavailable?: boolean;
 	  }
 	| {
 			kind: "check_suite";
@@ -348,22 +351,37 @@ const GH_API_MUTATING_FLAG_RE = /(?:^|\s)(?:-f|-F|--field|--raw-field|--input|-X
 
 /** Identify an agent-initiated PR action whose webhook echo should not re-wake the model. */
 export function detectPrActionCommand(command: string): PrAgentActionKind | null {
+	return detectPrActionCommands(command)[0]?.kind ?? null;
+}
+
+/**
+ * Identify every agent-initiated PR action in a shell command (including
+ * chained `&&` / `;` commands), with an optional explicit PR number per segment.
+ */
+export function detectPrActionCommands(command: string): Array<{ kind: PrAgentActionKind; prNumber?: number }> {
 	const stripped = stripShellQuotesAndComments(command);
-	if (ACTION_REVIEW_RE.test(stripped)) {
-		// Read-only `gh api .../reviews` without POST/field flags does not emit an event.
-		if (/\bgh\s+api\b/.test(stripped) && !/\bgh\s+pr\s+review\b/.test(stripped) && !GH_API_MUTATING_FLAG_RE.test(stripped)) {
-			return null;
+	const segments = stripped.split(/(?:&&|\|\||[;\n])/);
+	const actions: Array<{ kind: PrAgentActionKind; prNumber?: number }> = [];
+	for (const segment of segments) {
+		const trimmed = segment.trim();
+		if (!trimmed) continue;
+		let kind: PrAgentActionKind | null = null;
+		if (ACTION_REVIEW_RE.test(trimmed)) {
+			if (!(/\bgh\s+api\b/.test(trimmed) && !/\bgh\s+pr\s+review\b/.test(trimmed) && !GH_API_MUTATING_FLAG_RE.test(trimmed))) {
+				kind = "review";
+			}
+		} else if (ACTION_COMMENT_RE.test(trimmed)) {
+			if (!(/\bgh\s+api\b/.test(trimmed) && !/\bgh\s+(?:pr|issue)\s+comment\b/.test(trimmed) && !GH_API_MUTATING_FLAG_RE.test(trimmed))) {
+				kind = "comment";
+			}
+		} else if (ACTION_STATE_RE.test(trimmed)) {
+			kind = "state";
 		}
-		return "review";
-	}
-	if (ACTION_COMMENT_RE.test(stripped)) {
-		if (/\bgh\s+api\b/.test(stripped) && !/\bgh\s+(?:pr|issue)\s+comment\b/.test(stripped) && !GH_API_MUTATING_FLAG_RE.test(stripped)) {
-			return null;
+		if (kind) {
+			actions.push({ kind, prNumber: extractActionPrNumber(trimmed) ?? extractActionPrNumber(command) });
 		}
-		return "comment";
 	}
-	if (ACTION_STATE_RE.test(stripped)) return "state";
-	return null;
+	return actions;
 }
 
 /** Extract an explicit PR number mentioned in a `gh` command, if any. */
@@ -659,7 +677,15 @@ export function formatEventBatchMessage(
 					lines.push(`    ${bodyLine}`);
 				}
 			}
-			if (event.detail.comments.length > 0) {
+			if (event.detail.commentsUnavailable) {
+				missingDetails = true;
+				const commentsUrl = event.apiUrl ? `${event.apiUrl.replace(/\/+$/, "")}/comments` : undefined;
+				lines.push(
+					commentsUrl
+						? `  Inline comments could not be pre-fetched (api_url: ${commentsUrl}).`
+						: "  Inline comments could not be pre-fetched.",
+				);
+			} else if (event.detail.comments.length > 0) {
 				lines.push(`  Inline comments (${event.detail.comments.length}):`);
 				for (const comment of event.detail.comments) {
 					const loc = comment.path ? (comment.line ? `${comment.path}:${comment.line}` : comment.path) : "PR";

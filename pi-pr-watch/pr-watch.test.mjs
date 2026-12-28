@@ -28,6 +28,7 @@ import {
 	EVENT_STATE_CHANGED,
 	buildPrSnapshot,
 	detectPrActionCommand,
+	detectPrActionCommands,
 	detectPrCommand,
 	extractActionPrNumber,
 	extractPrFromCommandResult,
@@ -326,6 +327,21 @@ test("CloudEvent parsing and check-suite wake filtering work as documented", () 
 	assert.match(enrichedMsg, /src\/app\.ts:12:/);
 	assert.match(enrichedMsg, /Avoid shadowing `x`/);
 	assert.doesNotMatch(enrichedMsg, /Some event payloads were not pre-fetched/);
+
+	const partialReview = {
+		...review,
+		detail: {
+			kind: "review",
+			author: "chatgpt-codex-connector[bot]",
+			state: "COMMENTED",
+			body: "See inline comments",
+			comments: [],
+			commentsUnavailable: true,
+		},
+	};
+	const partialMsg = formatEventBatchMessage(makePullRequestRef("alice", "demo", 42), [partialReview]);
+	assert.match(partialMsg, /Inline comments could not be pre-fetched \(api_url: .*\/reviews\/1\/comments\)/);
+	assert.match(partialMsg, /Some event payloads were not pre-fetched/);
 });
 
 test("bot review state, GraphQL snapshot parsing, and compact footer badges cover every PR state", () => {
@@ -436,6 +452,15 @@ test("detectPrActionCommand recognizes mutating gh actions and ignores read-only
 	assert.equal(extractActionPrNumber("gh api repos/o/r/pulls/76/comments/12/replies -f body='hi'"), 76);
 	assert.equal(detectPrActionCommand("gh api repos/o/r/pulls/76/reviews --jq '.[]'"), null);
 	assert.equal(detectPrActionCommand("gh api repos/o/r/issues/76/comments"), null);
+	assert.deepEqual(
+		detectPrActionCommands(
+			"gh api repos/o/r/pulls/77/comments/1/replies -f body='a' && gh api repos/o/r/pulls/77/comments/2/replies -f body='b'",
+		),
+		[
+			{ kind: "review", prNumber: 77 },
+			{ kind: "review", prNumber: 77 },
+		],
+	);
 });
 
 test("auto-subscribes on gh pr create in scope, passes per-owner GH_TOKEN, and ignores out-of-scope PRs", async (t) => {
@@ -1032,6 +1057,75 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	assert.equal(h.sentMessages.length, 5);
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · ci …`)}`);
 
+	await h.emit("session_shutdown");
+});
+
+test("initial attach arms optimistic review checks and stale-commit bot reviews do not block current head", async (t) => {
+	// Start before the bot has reacted (reviewInProgress: false), simulating immediate attach after gh pr create.
+	let phase = 0;
+	let snapshot = {
+		state: "open",
+		merged: false,
+		draft: false,
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "CLEAN",
+		headRefOid: "sha-2",
+		unresolvedThreads: 0,
+		reviewInProgress: false,
+		botApprovedClean: false,
+		botCommentApprovedClean: false,
+	};
+
+	const h = createHarness({
+		config: {
+			owners: ["alice"],
+			reviewCheckIntervalMs: 25,
+			reviewCheckMaxAttempts: 6,
+		},
+		deps: {
+			fetchPrSnapshot: async () => {
+				phase++;
+				// On the second snapshot (first monitor tick), the bot has added EYES.
+				if (phase === 2) {
+					snapshot = { ...snapshot, reviewInProgress: true };
+				} else if (phase >= 4) {
+					snapshot = { ...snapshot, reviewInProgress: false, botApprovedClean: true };
+				}
+				return snapshot;
+			},
+			fetchEventDetail: async (event) => {
+				if (event.id === "stale-bot-review") {
+					return {
+						kind: "review",
+						author: "chatgpt-codex-connector[bot]",
+						state: "COMMENTED",
+						commitId: "sha-1",
+						body: "Old commit review",
+						comments: [],
+					};
+				}
+				return undefined;
+			},
+		},
+	});
+	t.after(h.cleanup);
+
+	await h.emit("session_start", { reason: "startup" });
+	await h.command("watch-pr", "https://github.com/alice/demo/pull/88");
+
+	// Wait for tick 1 (bot starts reviewing sha-2), then deliver a late bot review for sha-1.
+	await new Promise((resolve) => setTimeout(resolve, 40));
+	h.spawned[0].child.emitEvent({
+		id: "stale-bot-review",
+		type: EVENT_REVIEW_SUBMITTED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/88/reviews/1" },
+	});
+
+	// Wait for subsequent ticks where sha-2 finishes clean with reaction-only THUMBS_UP.
+	await new Promise((resolve) => setTimeout(resolve, 120));
+	assert.equal(h.sentMessages.length, 2);
+	assert.equal(h.sentMessages[0].message.details.events[0].detail.commitId, "sha-1");
+	assert.equal(h.sentMessages[1].message.details.cleanReview, true);
 	await h.emit("session_shutdown");
 });
 
