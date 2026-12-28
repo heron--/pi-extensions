@@ -308,8 +308,8 @@ test("CloudEvent parsing and check-suite wake filtering work as documented", () 
 
 	const msg = formatEventBatchMessage(makePullRequestRef("alice", "demo", 42), [review, failingCheck]);
 	assert.match(msg, /alice\/demo#42/);
-	assert.match(msg, /review\.submitted/);
-	assert.match(msg, /check_suite\.status\.changed \(failure\)/);
+	assert.match(msg, /Review submitted/);
+	assert.match(msg, /CI check failed/);
 	assert.match(msg, /gh api/);
 
 	const enrichedReview = {
@@ -323,10 +323,28 @@ test("CloudEvent parsing and check-suite wake filtering work as documented", () 
 		},
 	};
 	const enrichedMsg = formatEventBatchMessage(makePullRequestRef("alice", "demo", 42), [enrichedReview]);
+	assert.match(enrichedMsg, /- Review by chatgpt-codex-connector\[bot\] \(1 inline comment\)/);
 	assert.match(enrichedMsg, /Reviewer: chatgpt-codex-connector\[bot\] \| State: COMMENTED/);
 	assert.match(enrichedMsg, /src\/app\.ts:12:/);
 	assert.match(enrichedMsg, /Avoid shadowing `x`/);
 	assert.doesNotMatch(enrichedMsg, /Some event payloads were not pre-fetched/);
+
+	const enrichedComment = {
+		id: "evt-comment",
+		type: EVENT_COMMENT_CREATED,
+		detail: { kind: "comment", author: "bob", body: "Looks good, one quick question" },
+		raw: {},
+	};
+	const enrichedCheck = {
+		id: "evt-check",
+		type: EVENT_CHECK_SUITE_STATUS_CHANGED,
+		conclusion: "failure",
+		detail: { kind: "check_suite", conclusion: "failure", failedRuns: [{ name: "typecheck", conclusion: "failure" }] },
+		raw: {},
+	};
+	const readableMsg = formatEventBatchMessage(makePullRequestRef("alice", "demo", 42), [enrichedComment, enrichedCheck]);
+	assert.match(readableMsg, /- Comment from bob: Looks good, one quick question/);
+	assert.match(readableMsg, /- CI failed: typecheck/);
 
 	const partialReview = {
 		...review,
@@ -527,7 +545,7 @@ test("auto-subscribes on gh pr create in scope, passes per-owner GH_TOKEN, and i
 	assert.equal(h.sentMessages.length, 1);
 	assert.equal(h.sentMessages[0].message.customType, CUSTOM_MESSAGE_TYPE);
 	assert.deepEqual(h.sentMessages[0].options, { triggerTurn: true, deliverAs: "followUp" });
-	assert.match(h.sentMessages[0].message.content, /review\.submitted/);
+	assert.match(h.sentMessages[0].message.content, /Review submitted/);
 
 	await h.emit("session_shutdown");
 	assert.deepEqual(h.spawned[0].child.killed, ["SIGTERM"]);
@@ -1172,6 +1190,13 @@ test("PR event card fits every terminal width without overflowing", () => {
 			for (const width of [14, 20, 40, 80, 120]) {
 				const lines = card.render(width);
 				assert.ok(lines.length >= 1);
+				if (width >= 40) {
+					// House box ground (userMessageBg), mdLink blue border, and clickable PR title link.
+					assert.ok(lines[0].includes(theme.getBgAnsi("userMessageBg")), "top rule uses userMessageBg");
+					assert.ok(lines[0].includes(theme.fg("mdLink", "╭")), "border uses mdLink blue");
+					assert.ok(lines[0].includes(`\x1b]8;;${details.pr.url}\x07`), "title links to PR URL");
+					assert.ok(lines[0].includes(`PR #${details.pr.number}`), "title stays visible at width 40");
+				}
 				for (const line of lines) {
 					assert.ok(
 						visibleWidth(line) <= width,

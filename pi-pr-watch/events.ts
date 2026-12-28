@@ -605,26 +605,96 @@ export function shouldWakeForEvent(
 	return true;
 }
 
-/** Concise one-line label for one event (used in UI cards and summaries). */
-export function describeEvent(event: PullRequestEvent): string {
-	const name = shortEventType(event.type);
-	if (event.type === EVENT_CHECK_SUITE_STATUS_CHANGED && event.conclusion) {
-		const failedCount = event.detail?.kind === "check_suite" ? event.detail.failedRuns.length : 0;
-		return failedCount > 0 ? `${name} (${event.conclusion}, ${failedCount} failed)` : `${name} (${event.conclusion})`;
+function firstLinePreview(text: string | undefined, maxChars = 72): string | undefined {
+	if (!text) return undefined;
+	for (const rawLine of text.split(/\r?\n/)) {
+		const cleaned = rawLine.replace(/<!--[\s\S]*?-->/g, "").trim();
+		if (!cleaned) continue;
+		return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
 	}
-	if (event.detail?.kind === "review") {
-		const parts = [name];
-		if (event.detail.author) parts.push(`by ${event.detail.author}`);
-		if (event.detail.state) parts.push(`[${event.detail.state.toLowerCase()}]`);
-		if (event.detail.comments.length > 0) {
-			parts.push(`(${event.detail.comments.length} inline ${event.detail.comments.length === 1 ? "comment" : "comments"})`);
+	return undefined;
+}
+
+/** Human-readable one-line summary for one event (used in UI cards, notifications, and wake messages). */
+export function describeEvent(
+	event: PullRequestEvent,
+	prState?: PullRequestStateSummary | PullRequestSnapshot,
+): string {
+	switch (event.type) {
+		case EVENT_REVIEW_SUBMITTED: {
+			if (event.detail?.kind === "review") {
+				const by = event.detail.author ? ` by ${event.detail.author}` : "";
+				const count = event.detail.comments.length;
+				const countSuffix =
+					count > 0 ? ` (${count} inline ${count === 1 ? "comment" : "comments"})` : "";
+				switch (event.detail.state?.toUpperCase()) {
+					case "APPROVED":
+						return `Approved${by}${countSuffix}`;
+					case "CHANGES_REQUESTED":
+						return `Changes requested${by}${countSuffix}`;
+					case "DISMISSED":
+						return `Review${by} dismissed`;
+					default:
+						return `Review${by}${countSuffix}`;
+				}
+			}
+			return "Review submitted";
 		}
-		return parts.join(" ");
+
+		case EVENT_COMMENT_CREATED: {
+			if (event.detail?.kind === "comment") {
+				const header = event.detail.author ? `Comment from ${event.detail.author}` : "New comment";
+				const preview = firstLinePreview(event.detail.body);
+				return preview ? `${header}: ${preview}` : header;
+			}
+			return "New comment";
+		}
+
+		case EVENT_STATE_CHANGED: {
+			if (prState?.merged) return "Pull request merged";
+			if (prState?.state?.toLowerCase() === "closed") return "Pull request closed";
+			if (prState?.draft === true) return "Converted to draft";
+			if (prState?.draft === false) return "Marked ready for review";
+			return "Pull request state changed";
+		}
+
+		case EVENT_CHECK_SUITE_STATUS_CHANGED: {
+			if (event.detail?.kind === "check_suite" && event.detail.failedRuns.length > 0) {
+				const shown = event.detail.failedRuns.slice(0, 2).map((run) => run.name);
+				const extra = event.detail.failedRuns.length > 2 ? ` +${event.detail.failedRuns.length - 2}` : "";
+				return `CI failed: ${shown.join(", ")}${extra}`;
+			}
+			switch (event.conclusion?.toLowerCase()) {
+				case "failure":
+				case "error":
+				case "startup_failure":
+					return "CI check failed";
+				case "timed_out":
+					return "CI check timed out";
+				case "cancelled":
+					return "CI check cancelled";
+				case "action_required":
+					return "CI check requires action";
+				case "success":
+					return "CI checks passed";
+				case "skipped":
+					return "CI checks skipped";
+				case "neutral":
+					return "CI checks neutral";
+				default:
+					return event.conclusion ? `CI check finished (${event.conclusion})` : "CI check suite updated";
+			}
+		}
+
+		case EVENT_MERGE_CONFLICT:
+			return "Merge conflict detected";
+
+		case EVENT_HEAD_CHANGED:
+			return "New commits pushed";
+
+		default:
+			return shortEventType(event.type);
 	}
-	if (event.detail?.kind === "comment" && event.detail.author) {
-		return `${name} by ${event.detail.author}`;
-	}
-	return name;
 }
 
 export function describePrState(state: PullRequestStateSummary | PullRequestSnapshot | undefined): string | undefined {
@@ -656,7 +726,7 @@ export function formatEventBatchMessage(
 
 	let missingDetails = false;
 	for (const event of events) {
-		const parts = [`- ${describeEvent(event)}`];
+		const parts = [`- ${describeEvent(event, options?.prState)}`];
 		if (!event.detail && event.apiUrl) parts.push(`api_url: ${event.apiUrl}`);
 		if (event.time) parts.push(`at ${event.time}`);
 		lines.push(parts.join(" | "));

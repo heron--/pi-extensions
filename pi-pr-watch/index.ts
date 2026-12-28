@@ -1,7 +1,17 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import { CORNER_BL, CORNER_BR, CORNER_TL, CORNER_TR, groundRow, labelRuleRow, railRow } from "../lib/box.ts";
+import {
+	CORNER_BL,
+	CORNER_BR,
+	CORNER_TL,
+	CORNER_TR,
+	LINK_CLOSE,
+	groundRow,
+	labelRuleRow,
+	railRow,
+} from "../lib/box.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { icon, refreshIconsForSession } from "../lib/icons.ts";
 import {
 	configPath,
@@ -40,9 +50,10 @@ interface PrWatchSessionState {
 
 const ICON_WATCH = ["\u{f407}", "●"] as const; // nf-oct-git_pull_request
 const LINK_OPEN = "\x1b]8;;";
-const LINK_CLOSE = "\x1b]8;;\x07";
 const MIN_BOX_WIDTH = 20;
 const PAD_X = 1;
+const HOUSE_COLOR = "mdLink" as const;
+const HOUSE_BG = "userMessageBg" as const;
 
 export interface PrEventMessageDetails {
 	pr: PullRequestRef;
@@ -105,7 +116,10 @@ export function prWatchStatusText(
 	return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
-/** Render one PR event notification card inside the transcript box language. */
+/**
+ * Render one PR event notification card in the shared house box style:
+ * `mdLink` blue rules, rails, and bold clickable title on `userMessageBg`.
+ */
 export function renderPrEventCard(
 	details: PrEventMessageDetails,
 	expanded: boolean,
@@ -118,26 +132,39 @@ export function renderPrEventCard(
 			if (width < MIN_BOX_WIDTH) {
 				const summary = details.cleanReview
 					? "review passed"
-					: details.events.map(describeEvent).join(", ");
+					: details.events.map((event) => describeEvent(event, details.prState)).join(", ");
 				const compact = `${icon(...ICON_WATCH)} #${details.pr.number}: ${summary}`;
-				return [truncateToWidth(theme.fg("accent", compact), Math.max(1, width), "…")];
+				return [truncateToWidth(theme.fg(HOUSE_COLOR, compact), Math.max(1, width), "…")];
 			}
 
-			const paintBorder = (text: string) => theme.fg("borderMuted", text);
-			const bgAnsi = theme.getBgAnsi("customMessageBg");
+			const paintFrame = (text: string) => theme.fg(HOUSE_COLOR, text);
+			const bgAnsi = theme.getBgAnsi(HOUSE_BG);
 			const fill = (row: string) => groundRow(row, bgAnsi);
-			const padTo = Math.max(1, width - 2 - PAD_X * 2);
+			const inner = width - 2;
+			const padTo = Math.max(1, inner - PAD_X * 2);
+			const row = (line: string) => railRow({ line, paint: paintFrame, padX: PAD_X, padTo, bg: fill });
 
-			const title = `${theme.fg("accent", icon(...ICON_WATCH))} ${theme.fg("accent", `PR #${details.pr.number}`)} ${theme.fg("muted", `· ${details.pr.owner}/${details.pr.repo}`)}`;
+			const prTitle = formatPrLink(
+				details.pr,
+				theme.bold(theme.fg(HOUSE_COLOR, `${icon(...ICON_WATCH)} PR #${details.pr.number}`)),
+			);
+			const repoSuffix = theme.fg("muted", `· ${details.pr.owner}/${details.pr.repo}`);
+			const titleBudget = Math.max(1, inner - 2);
+			const rawTitle = `${prTitle} ${repoSuffix}`;
+			const title =
+				visibleWidth(rawTitle) > titleBudget
+					? `${truncateToWidth(rawTitle, titleBudget, "…")}${LINK_CLOSE}`
+					: rawTitle;
 			const rows: string[] = [
 				fill(
 					labelRuleRow({
 						width,
-						paint: paintBorder,
+						paint: paintFrame,
 						cornerL: CORNER_TL,
 						cornerR: CORNER_TR,
 						label: title,
 						side: "left",
+						padLabel: true,
 					}),
 				),
 			];
@@ -145,120 +172,62 @@ export function renderPrEventCard(
 			let hasExpandableMeta = false;
 			if (details.cleanReview) {
 				rows.push(
-					fill(
-						railRow({
-							line: `${theme.fg("success", "✓")} ${theme.fg("text", "automated review completed with no findings")}`,
-							paint: paintBorder,
-							padX: PAD_X,
-							padTo,
-						}),
-					),
+					row(`${theme.fg("success", "✓")} ${theme.fg("text", "Automated review completed with no findings")}`),
 				);
 			}
 
 			for (const event of details.events) {
-				const bullet = `${theme.fg("accent", "•")} ${theme.fg("text", describeEvent(event))}`;
-				rows.push(fill(railRow({ line: bullet, paint: paintBorder, padX: PAD_X, padTo })));
+				rows.push(row(`${theme.fg(HOUSE_COLOR, "•")} ${theme.fg("text", describeEvent(event, details.prState))}`));
 				if (event.detail || event.apiUrl || event.time) hasExpandableMeta = true;
 				if (expanded) {
 					if (event.detail?.kind === "comment") {
 						const firstLines = event.detail.body.split(/\r?\n/).filter((l) => l.trim()).slice(0, 4);
 						for (const line of firstLines) {
-							rows.push(fill(railRow({ line: `  ${theme.fg("muted", line.trim())}`, paint: paintBorder, padX: PAD_X, padTo })));
+							rows.push(row(`  ${theme.fg("muted", line.trim())}`));
 						}
 					} else if (event.detail?.kind === "review") {
 						for (const comment of event.detail.comments.slice(0, 5)) {
 							const loc = comment.path ? (comment.line ? `${comment.path}:${comment.line}` : comment.path) : "PR";
 							const preview = comment.body.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
-							rows.push(
-								fill(
-									railRow({
-										line: `  ${theme.fg("muted", `${loc}: ${preview}`)}`,
-										paint: paintBorder,
-										padX: PAD_X,
-										padTo,
-									}),
-								),
-							);
+							rows.push(row(`  ${theme.fg("muted", `${loc}: ${preview}`)}`));
 						}
 					} else if (event.detail?.kind === "check_suite") {
 						for (const run of event.detail.failedRuns.slice(0, 5)) {
-							rows.push(
-								fill(
-									railRow({
-										line: `  ${theme.fg("warning", `${run.name}: ${run.conclusion ?? "failed"}`)}`,
-										paint: paintBorder,
-										padX: PAD_X,
-										padTo,
-									}),
-								),
-							);
+							rows.push(row(`  ${theme.fg("warning", `${run.name}: ${run.conclusion ?? "failed"}`)}`));
 						}
 					}
 					if (event.apiUrl) {
-						rows.push(
-							fill(
-								railRow({
-									line: `  ${theme.fg("dim", event.apiUrl)}`,
-									paint: paintBorder,
-									padX: PAD_X,
-									padTo,
-								}),
-							),
-						);
+						rows.push(row(`  ${theme.fg("dim", event.apiUrl)}`));
 					}
 					if (event.time) {
-						rows.push(
-							fill(
-								railRow({
-									line: `  ${theme.fg("dim", event.time)}`,
-									paint: paintBorder,
-									padX: PAD_X,
-									padTo,
-								}),
-							),
-						);
+						rows.push(row(`  ${theme.fg("dim", event.time)}`));
 					}
 				}
 			}
 
 			const stateText = describePrState(details.prState);
 			if (stateText) {
-				rows.push(
-					fill(
-						railRow({
-							line: `${theme.fg("muted", "State:")} ${theme.fg("text", stateText)}`,
-							paint: paintBorder,
-							padX: PAD_X,
-							padTo,
-						}),
-					),
-				);
+				rows.push(row(`${theme.fg("muted", "State:")} ${theme.fg("text", stateText)}`));
 			}
 
 			if (details.stoppedReason) {
-				rows.push(
-					fill(
-						railRow({
-							line: theme.fg("dim", details.stoppedReason),
-							paint: paintBorder,
-							padX: PAD_X,
-							padTo,
-						}),
-					),
-				);
+				rows.push(row(theme.fg("dim", details.stoppedReason)));
 			}
 
-			const bottomLabel = !expanded && hasExpandableMeta && expandHint ? expandHint : undefined;
+			const bottomStamp =
+				!expanded && hasExpandableMeta && expandHint && inner - visibleWidth(` ${expandHint} `) >= 2
+					? expandHint
+					: undefined;
 			rows.push(
 				fill(
 					labelRuleRow({
 						width,
-						paint: paintBorder,
+						paint: paintFrame,
 						cornerL: CORNER_BL,
 						cornerR: CORNER_BR,
-						label: bottomLabel,
+						label: bottomStamp,
 						side: "right",
+						padLabel: true,
 					}),
 				),
 			);
