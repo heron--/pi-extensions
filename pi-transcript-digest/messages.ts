@@ -27,6 +27,7 @@ export interface ConversationAgentStartItem {
 
 export interface ConversationAgentEndItem extends Pick<ConversationActivityItem, "toolCalls" | "thinkingBlocks"> {
 	role: "agent-end";
+	prEvents?: number;
 	agentMs?: number;
 	userMs?: number;
 }
@@ -65,13 +66,20 @@ export interface ConversationNoticeItem {
 	text: string;
 }
 
-/** Pull request event stream notification from `pi-pr-watch`. */
+export interface ConversationPrInlineComment {
+	location?: string;
+	preview: string;
+}
+
+/** Pull request event stream notification from `pi-pr-watch`, shown inline in an agent turn. */
 export interface ConversationPrEventItem {
 	role: "pr-event";
 	title: string;
 	repo?: string;
 	url?: string;
 	events: string[];
+	/** Compact 1-line previews of pre-fetched inline review comments. */
+	inlineComments: ConversationPrInlineComment[];
 	cleanReview?: boolean;
 	state?: string;
 	stoppedReason?: string;
@@ -304,6 +312,7 @@ interface PendingState extends Pick<ConversationActivityItem, "toolCalls" | "thi
 	sectionOpen: boolean;
 	totalToolCalls: number;
 	totalThinkingBlocks: number;
+	totalPrEvents: number;
 	/** When Pi picked up the user interaction that started the section. */
 	turnStart?: number;
 	/** When the latest assistant message or tool result in the section was persisted. */
@@ -315,7 +324,15 @@ interface PendingState extends Pick<ConversationActivityItem, "toolCalls" | "thi
 }
 
 function pendingState(): PendingState {
-	return { toolCalls: 0, thinkingBlocks: 0, sectionOpen: false, totalToolCalls: 0, totalThinkingBlocks: 0, questions: new Map() };
+	return {
+		toolCalls: 0,
+		thinkingBlocks: 0,
+		sectionOpen: false,
+		totalToolCalls: 0,
+		totalThinkingBlocks: 0,
+		totalPrEvents: 0,
+		questions: new Map(),
+	};
 }
 
 // Sub-second differences are timestamp noise rather than a useful displayed duration.
@@ -343,10 +360,12 @@ function closeAgentSection(items: ConversationItem[], pending: PendingState, use
 	const userMs = user && pending.handedBack ? elapsedMs(pending.agentEnd, user.sentAt) : undefined;
 	items.push({
 		role: "agent-end", toolCalls: pending.totalToolCalls, thinkingBlocks: pending.totalThinkingBlocks,
+		...(pending.totalPrEvents > 0 ? { prEvents: pending.totalPrEvents } : {}),
 		...(agentMs !== undefined ? { agentMs } : {}),
 		...(userMs !== undefined ? { userMs } : {}),
 	});
 	pending.sectionOpen = false;
+	pending.totalPrEvents = 0;
 }
 
 /** Answers end the agent section like a user message; the agent was waiting on them. */
@@ -391,10 +410,17 @@ function appendConversationMessage(message: AgentMessage, items: ConversationIte
 	items.push(item);
 }
 
-function firstPreviewLine(value: unknown, maxChars = 72): string | undefined {
+function firstPreviewLine(value: unknown, maxChars = 96): string | undefined {
 	if (typeof value !== "string") return undefined;
 	for (const rawLine of safeText(value).split("\n")) {
-		const cleaned = rawLine.replace(/<!--[\s\S]*?-->/g, "").trim();
+		const cleaned = rawLine
+			.replace(/<!--[\s\S]*?-->/g, "")
+			.replace(/!\[([^\]]*?)\s*Badge\]\([^)]*\)/gi, "[$1]")
+			.replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+			.replace(/<\/?sub>/gi, "")
+			.replace(/\*\*/g, "")
+			.replace(/\s+/g, " ")
+			.trim();
 		if (!cleaned) continue;
 		return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
 	}
@@ -544,10 +570,22 @@ export function prEventItem(entry: Extract<SessionEntry, { type: "custom_message
 	const stoppedReason = oneLine(details?.stoppedReason);
 
 	const events: string[] = [];
+	const inlineComments: ConversationPrInlineComment[] = [];
 	if (details && Array.isArray(details.events)) {
 		for (const rawEvent of details.events) {
 			const label = describePrEventEntry(rawEvent, prState);
 			if (label) events.push(label);
+			if (isRecord(rawEvent) && isRecord(rawEvent.detail) && rawEvent.detail.kind === "review" && Array.isArray(rawEvent.detail.comments)) {
+				for (const rawComment of rawEvent.detail.comments) {
+					if (!isRecord(rawComment)) continue;
+					const preview = firstPreviewLine(rawComment.body);
+					if (!preview) continue;
+					const path = oneLine(rawComment.path);
+					const line = typeof rawComment.line === "number" && Number.isInteger(rawComment.line) ? rawComment.line : undefined;
+					const location = path ? (line !== undefined ? `${path}:${line}` : path) : undefined;
+					inlineComments.push({ ...(location ? { location } : {}), preview });
+				}
+			}
 		}
 	}
 
@@ -569,6 +607,7 @@ export function prEventItem(entry: Extract<SessionEntry, { type: "custom_message
 		...(repo ? { repo } : {}),
 		...(url ? { url } : {}),
 		events,
+		inlineComments,
 		...(cleanReview ? { cleanReview: true } : {}),
 		...(state ? { state } : {}),
 		...(stoppedReason ? { stoppedReason } : {}),
@@ -576,6 +615,7 @@ export function prEventItem(entry: Extract<SessionEntry, { type: "custom_message
 	};
 }
 
+/** PR events happen inline within the active agent turn rather than splitting sections. */
 function appendPrEventEntry(
 	entry: Extract<SessionEntry, { type: "custom_message" }>,
 	items: ConversationItem[],
@@ -583,9 +623,11 @@ function appendPrEventEntry(
 ): void {
 	const item = prEventItem(entry);
 	if (!item) return;
-	closeAgentSection(items, pending);
-	pending.turnStart = item.timestamp;
-	pending.agentEnd = undefined;
+	appendActivity(items, pending, item.timestamp);
+	pending.totalPrEvents += Math.max(1, item.events.length);
+	pending.turnStart ??= item.timestamp;
+	pending.activitySince = item.timestamp ?? pending.activitySince;
+	if (pending.turnStart !== undefined) pending.agentEnd = item.timestamp ?? pending.agentEnd;
 	pending.handedBack = false;
 	items.push(item);
 }
@@ -747,41 +789,39 @@ function renderAnswers(item: ConversationAnswersItem, contentWidth: number, them
 	return rows;
 }
 
-function renderPrEventHeader(
-	item: ConversationPrEventItem,
-	width: number,
-	theme: Theme,
-	hasPriorMessage: boolean,
-): string[] {
-	const lines = [paneRow("", width)];
-	if (hasPriorMessage) lines.push(paneRow("", width));
-	const contentWidth = Math.max(1, width - ROW_GUTTER * 2);
-	const styledTitle = theme.fg("mdLink", theme.bold(item.title));
-	const title = item.url ? `${LINK_OPEN}${item.url}\x07${styledTitle}${LINK_CLOSE}` : styledTitle;
-	const detail = item.repo ? ` ${theme.fg("dim", `· ${item.repo}`)}` : "";
-	const timestamp = messageTimestamp(item.timestamp);
-	const stamp = timestamp ? ` ${theme.fg("dim", timestamp)}` : "";
-	for (const wrapped of wrapTextWithAnsi(title + detail + stamp, contentWidth)) {
-		const closed = item.url && wrapped.includes(LINK_OPEN) && !wrapped.endsWith(LINK_CLOSE) ? `${wrapped}${LINK_CLOSE}` : wrapped;
-		lines.push(paneRow(closed, width));
-	}
-	lines.push(paneRow(theme.fg("mdLink", "─".repeat(contentWidth)), width));
-	return lines;
-}
-
-function renderPrEventBody(item: ConversationPrEventItem, contentWidth: number, theme: Theme): string[] {
+function renderPrEventInline(item: ConversationPrEventItem, contentWidth: number, theme: Theme): string[] {
 	const rows: string[] = [];
-	if (item.cleanReview) {
-		rows.push(...hangingRows(`${theme.fg("success", "✓")} `, "Automated review completed with no findings", 2, contentWidth));
+	const styledTitle = theme.fg("mdLink", theme.bold(item.title));
+	const linkedTitle = item.url ? `${LINK_OPEN}${item.url}\x07${styledTitle}${LINK_CLOSE}` : styledTitle;
+	const closeLink = (row: string) =>
+		item.url && row.includes(LINK_OPEN) && !row.endsWith(LINK_CLOSE) ? `${row}${LINK_CLOSE}` : row;
+	const indent = Math.min(2, Math.max(0, contentWidth - 1));
+
+	if (item.cleanReview && item.events.length === 0) {
+		const suffix = item.state ? ` ${theme.fg("dim", `(${item.state.replace(/^open · /, "")})`)}` : "";
+		const line = `${linkedTitle} ${theme.fg("dim", "·")} ${theme.fg("success", "✓")} ${theme.fg("mdLink", "Automated review passed")}${suffix}`;
+		for (const wrapped of wrapTextWithAnsi(line, contentWidth)) rows.push(closeLink(wrapped));
+	} else if (item.events.length === 1) {
+		const line = `${linkedTitle} ${theme.fg("dim", "·")} ${theme.fg("mdLink", item.events[0]!)}`;
+		for (const wrapped of wrapTextWithAnsi(line, contentWidth)) rows.push(closeLink(wrapped));
+	} else {
+		const repo = item.repo ? ` ${theme.fg("dim", `· ${item.repo}`)}` : "";
+		for (const wrapped of wrapTextWithAnsi(linkedTitle + repo, contentWidth)) rows.push(closeLink(wrapped));
+		if (item.cleanReview) {
+			rows.push(...hangingRows(`${" ".repeat(indent)}${theme.fg("success", "✓")} `, "Automated review completed with no findings", indent + 2, contentWidth));
+		}
+		for (const summary of item.events) {
+			rows.push(...hangingRows(`${" ".repeat(indent)}${theme.fg("mdLink", "•")} `, theme.fg("mdLink", summary), indent + 2, contentWidth));
+		}
 	}
-	for (const summary of item.events) {
-		rows.push(...hangingRows(`${theme.fg("mdLink", "•")} `, summary, 2, contentWidth));
+
+	for (const comment of item.inlineComments) {
+		const prefix = comment.location ? `${theme.fg("mdLink", comment.location)}${theme.fg("dim", " — ")}` : "";
+		rows.push(...hangingRows(`${" ".repeat(indent)}${theme.fg("mdLink", "•")} `, `${prefix}${comment.preview}`, indent + 2, contentWidth));
 	}
-	if (item.state) {
-		rows.push(...wrapTextWithAnsi(`${theme.fg("dim", "State:")} ${item.state}`, contentWidth));
-	}
+
 	if (item.stoppedReason) {
-		rows.push(...wrapTextWithAnsi(theme.fg("dim", theme.italic(item.stoppedReason)), contentWidth));
+		rows.push(...hangingRows(" ".repeat(indent), theme.fg("dim", theme.italic(item.stoppedReason)), indent, contentWidth));
 	}
 	return rows;
 }
@@ -795,9 +835,9 @@ function renderItems(messages: readonly ConversationItem[], width: number, theme
 	};
 	for (const message of messages) {
 		if (message.role === "pr-event") {
-			lines.push(...renderPrEventHeader(message, width, theme, hasContent));
+			lines.push(paneRow("", width));
 			hasContent = true;
-			for (const row of renderPrEventBody(message, contentWidth, theme)) lines.push(paneRow(row, width));
+			for (const row of renderPrEventInline(message, contentWidth, theme)) lines.push(paneRow(row, width));
 			continue;
 		}
 		if (message.role === "questions") {
@@ -828,12 +868,16 @@ function renderItems(messages: readonly ConversationItem[], width: number, theme
 		}
 		if (message.role === "agent-end") {
 			lines.push(paneRow(theme.fg("warning", "─".repeat(contentWidth)), width));
+			const prPart =
+				message.prEvents && message.prEvents > 0
+					? theme.fg("mdLink", theme.italic(`, ${message.prEvents} PR event${message.prEvents === 1 ? "" : "s"}`))
+					: "";
 			const elapsed = [
 				...(message.agentMs !== undefined ? [`Agent turn ${formatElapsed(message.agentMs)}`] : []),
 				...(message.userMs !== undefined ? [`User turn ${formatElapsed(message.userMs)}`] : []),
 			];
 			const time = elapsed.length ? theme.fg("dim", theme.italic(` · ${elapsed.join(" · ")}`)) : "";
-			appendSummary(theme.fg("dim", theme.italic("Total: ")) + activitySummary(message, theme) + time);
+			appendSummary(theme.fg("dim", theme.italic("Total: ")) + activitySummary(message, theme) + prPart + time);
 			continue;
 		}
 		if (message.role === "user") {

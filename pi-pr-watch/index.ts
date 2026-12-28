@@ -188,7 +188,14 @@ export function renderPrEventCard(
 					} else if (event.detail?.kind === "review") {
 						for (const comment of event.detail.comments.slice(0, 5)) {
 							const loc = comment.path ? (comment.line ? `${comment.path}:${comment.line}` : comment.path) : "PR";
-							const preview = comment.body.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+							const rawFirst = comment.body.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+							const preview = rawFirst
+								.replace(/!\[([^\]]*?)\s*Badge\]\([^)]*\)/gi, "[$1]")
+								.replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+								.replace(/<\/?sub>/gi, "")
+								.replace(/\*\*/g, "")
+								.replace(/\s+/g, " ")
+								.trim();
 							rows.push(row(`  ${theme.fg("muted", `${loc}: ${preview}`)}`));
 						}
 					} else if (event.detail?.kind === "check_suite") {

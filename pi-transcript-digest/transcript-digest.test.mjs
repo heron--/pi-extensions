@@ -1114,7 +1114,7 @@ test("incompatible or regular layouts remain untouched", () => {
 	assert(renderer.layoutRoot instanceof Container);
 });
 
-test("PR events appear in the digest in mdLink blue, close the prior agent section, and skip hidden entries", () => {
+test("PR events appear inline in the agent turn in mdLink blue, show review comments, and count in Total", () => {
 	const prReviewEntry = {
 		type: "custom_message",
 		id: "3",
@@ -1132,7 +1132,13 @@ test("PR events appear in the digest in mdLink blue, close the prior agent secti
 						kind: "review",
 						author: "chatgpt-codex-connector[bot]",
 						state: "COMMENTED",
-						comments: [{ path: "index.ts", line: 10, body: "Fix edge case" }],
+						comments: [
+							{
+								path: "index.ts",
+								line: 10,
+								body: "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow)</sub></sub>  Fix edge case**\n\nMore details.",
+							},
+						],
 					},
 				},
 			],
@@ -1172,16 +1178,16 @@ test("PR events appear in the digest in mdLink blue, close the prior agent secti
 		entry("5", assistant([{ type: "text", text: "Fixed the finding." }])),
 	];
 
+	// PR event stays inside the single Agent section — no split into separate Agent sections.
 	const items = conversationItems(entries);
 	assert.deepEqual(
 		items.map((item) => item.role),
-		["user", "agent-start", "assistant", "agent-end", "pr-event", "agent-start", "assistant"],
+		["user", "agent-start", "assistant", "pr-event", "assistant"],
 	);
 	const prItem = items.find((item) => item.role === "pr-event");
 	assert.equal(prItem.title, "PR #77");
-	assert.equal(prItem.repo, "alice/demo");
 	assert.deepEqual(prItem.events, ["Review by chatgpt-codex-connector[bot] (1 inline comment)"]);
-	assert.equal(prItem.state, "open · 1 comment");
+	assert.deepEqual(prItem.inlineComments, [{ location: "index.ts:10", preview: "[P2] Fix edge case" }]);
 
 	const pane = new ConversationPane(session(entries), theme);
 	for (const width of [18, 24, 40, 80]) {
@@ -1193,16 +1199,24 @@ test("PR events appear in the digest in mdLink blue, close the prior agent secti
 	const rendered80 = pane.render(80);
 	const joined = rendered80.join("\n");
 	const plain = stripTerminalSequences(joined);
-	assert.ok(joined.includes("\x1b[36m"), "PR event header, rule, and bullet use mdLink blue");
+	assert.ok(joined.includes("\x1b[36m"), "PR event line and Total count use mdLink blue");
 	assert.ok(joined.includes("\x1b]8;;https://github.com/alice/demo/pull/77\x07"), "PR #77 title links to PR URL");
-	assert.ok(plain.includes("PR #77 · alice/demo"), plain);
-	assert.ok(plain.includes("Review by chatgpt-codex-connector[bot] (1 inline comment)"), plain);
-	assert.ok(plain.includes("State: open · 1 comment"), plain);
+	assert.ok(plain.includes("PR #77 · Review by chatgpt-codex-connector[bot] (1 inline comment)"), plain);
+	assert.ok(plain.includes("index.ts:10 — [P2] Fix edge case"), plain);
+	assert.ok(plain.includes("Total: 0 tool calls, 0 thinking blocks, 1 PR event"), plain);
 	assert.ok(!plain.includes("[pi-pr-watch] error"), "display:false entries stay hidden");
 
-	// Incremental branch append renders the newly appended clean-review entry too.
+	// Incremental branch append keeps everything in the same section and increments Total to 2 PR events.
 	entries.push(cleanReviewEntry);
 	const afterAppend = stripTerminalSequences(pane.render(80).join("\n"));
-	assert.ok(afterAppend.includes("Automated review completed with no findings"), afterAppend);
-	assert.ok(afterAppend.includes("State: open · ready to merge"), afterAppend);
+	assert.ok(afterAppend.includes("PR #77 · ✓ Automated review passed (ready to merge)"), afterAppend);
+	assert.ok(afterAppend.includes("Total: 0 tool calls, 0 thinking blocks, 2 PR events"), afterAppend);
+
+	// A subsequent user turn starts a fresh Agent section with prEvents reset to 0.
+	entries.push(entry("7", user("thanks")), entry("8", assistant([{ type: "text", text: "You're welcome." }])));
+	const afterNextTurn = stripTerminalSequences(pane.render(80).join("\n"));
+	const totals = afterNextTurn.split("\n").filter((line) => line.includes("Total:"));
+	assert.equal(totals.length, 2);
+	assert.ok(totals[0].includes("2 PR events"), totals[0]);
+	assert.ok(!totals[1].includes("PR event"), totals[1]);
 });
