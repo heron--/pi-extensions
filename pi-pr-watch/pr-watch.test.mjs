@@ -1362,16 +1362,17 @@ test("PR event card fits every terminal width without overflowing", () => {
 
 	for (const details of cases) {
 		for (const expanded of [false, true]) {
-			const card = renderPrEventCard(details, expanded, theme, "Ctrl+O to expand");
+			const card = renderPrEventCard(details, expanded, theme);
 			for (const width of [14, 20, 40, 80, 120]) {
 				const lines = card.render(width);
 				assert.ok(lines.length >= 1);
 				if (width >= 40) {
-					// House box ground (userMessageBg), mdLink blue border, and clickable PR title link.
+					// House box ground (userMessageBg), mdLink blue border, clickable PR title link, and clean bottom rule (no ctrl+o hint).
 					assert.ok(lines[0].includes(theme.getBgAnsi("userMessageBg")), "top rule uses userMessageBg");
 					assert.ok(lines[0].includes(theme.fg("mdLink", "╭")), "border uses mdLink blue");
 					assert.ok(lines[0].includes(`\x1b]8;;${details.pr.url}\x07`), "title links to PR URL");
 					assert.ok(lines[0].includes(`PR #${details.pr.number}`), "title stays visible at width 40");
+					assert.doesNotMatch(lines.at(-1), /to expand/i, "bottom border carries no ctrl+o hint");
 				}
 				for (const line of lines) {
 					assert.ok(
@@ -1382,4 +1383,73 @@ test("PR event card fits every terminal width without overflowing", () => {
 			}
 		}
 	}
+});
+
+test("clicking a PR event card toggles expansion while Ctrl+O resets per-card overrides", async (t) => {
+	const theme = testTheme();
+	const h = createHarness();
+	t.after(h.cleanup);
+	const renderer = h.renderers.get(CUSTOM_MESSAGE_TYPE);
+	assert.equal(typeof renderer, "function");
+
+	const details = {
+		pr: makePullRequestRef("alice", "demo", 77),
+		events: [
+			{
+				id: "1",
+				type: EVENT_REVIEW_SUBMITTED,
+				apiUrl: "https://api.github.com/repos/alice/demo/pulls/77/reviews/1",
+				detail: {
+					kind: "review",
+					author: "chatgpt-codex-connector[bot]",
+					state: "COMMENTED",
+					comments: [{ path: "pi-pr-watch/index.ts", line: 42, body: "Click to reveal me" }],
+				},
+				raw: {},
+			},
+		],
+	};
+	const message = { customType: CUSTOM_MESSAGE_TYPE, content: "update", display: true, details };
+	const click = {
+		type: "click",
+		button: "left",
+		x: 5,
+		y: 1,
+		screenX: 5,
+		screenY: 1,
+		width: 80,
+		height: 3,
+		shift: false,
+		alt: false,
+		ctrl: false,
+	};
+
+	const card = renderer(message, { expanded: false, outputPad: 1 }, theme);
+	assert.doesNotMatch(card.render(80).join("\n"), /Click to reveal me/);
+	// Non-clicks and modified clicks are left unhandled (preserving selection/scroll/link modifiers).
+	assert.equal(card.handleMouse({ ...click, type: "move" }), undefined);
+	assert.equal(card.handleMouse({ ...click, ctrl: true }), undefined);
+	assert.equal(card.handleMouse({ ...click, button: "right" }), undefined);
+
+	// Plain left-click expands this card.
+	assert.deepEqual(card.handleMouse(click), { handled: true, render: true });
+	assert.match(card.render(80).join("\n"), /Click to reveal me/);
+
+	// Rebuilding at the same base expanded state (e.g. theme/resize) preserves the clicked state.
+	const rebuilt = renderer(message, { expanded: false, outputPad: 1 }, theme);
+	assert.match(rebuilt.render(80).join("\n"), /Click to reveal me/);
+
+	// Global Ctrl+O changing `renderOptions.expanded` overrides the per-card toggle.
+	const afterCtrlO = renderer(message, { expanded: true, outputPad: 1 }, theme);
+	assert.match(afterCtrlO.render(80).join("\n"), /Click to reveal me/);
+	const afterCollapseAll = renderer(message, { expanded: false, outputPad: 1 }, theme);
+	assert.doesNotMatch(afterCollapseAll.render(80).join("\n"), /Click to reveal me/);
+
+	// A card without expandable metadata ignores clicks.
+	const cleanCard = renderPrEventCard(
+		{ pr: makePullRequestRef("alice", "demo", 77), events: [], cleanReview: true },
+		false,
+		theme,
+	);
+	assert.equal(cleanCard.handleMouse(click), undefined);
 });
