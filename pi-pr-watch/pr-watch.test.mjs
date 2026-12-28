@@ -935,6 +935,9 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 						comments: [{ path: "index.ts", line: 10, body: "Fixed" }],
 					};
 				}
+				if (event.id === "alice-real-comment") {
+					return { kind: "comment", author: "alice", body: "Real comment from web UI" };
+				}
 				if (event.id === "other-user-comment-1") {
 					return { kind: "comment", author: "bob", body: "Can you check this?" };
 				}
@@ -972,12 +975,12 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	await flushMicrotasks();
 	assert.equal(h.sentMessages.length, 0);
 
-	// 2) Agent runs `gh pr ready 52` -> subsequent open state.changed self-echo is suppressed.
-	await h.emit("tool_result", {
+	// 2) Agent dispatches `gh pr ready 52` -> self-echo arriving BEFORE tool_result finishes
+	// is still suppressed because actions are recorded at tool_call time, and errored calls clean up.
+	await h.emit("tool_call", {
+		toolCallId: "tc-ready-1",
 		toolName: "bash",
-		isError: false,
-		input: { command: "gh pr ready 52" },
-		content: [{ type: "text", text: "marked ready\n" }],
+		input: { command: "gh pr ready 52 && sleep 5" },
 	});
 	h.spawned[0].child.emitEvent({
 		id: "self-ready-1",
@@ -986,6 +989,34 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	});
 	await flushMicrotasks();
 	assert.equal(h.sentMessages.length, 0);
+	await h.emit("tool_result", {
+		toolCallId: "tc-ready-1",
+		toolName: "bash",
+		isError: false,
+		input: { command: "gh pr ready 52 && sleep 5" },
+		content: [{ type: "text", text: "marked ready\n" }],
+	});
+
+	// Failed bash command discards its pending action so a subsequent comment is not suppressed.
+	await h.emit("tool_call", {
+		toolCallId: "tc-fail-1",
+		toolName: "bash",
+		input: { command: "gh pr comment 52 --body 'failed'" },
+	});
+	await h.emit("tool_result", {
+		toolCallId: "tc-fail-1",
+		toolName: "bash",
+		isError: true,
+		input: { command: "gh pr comment 52 --body 'failed'" },
+		content: [{ type: "text", text: "error\n" }],
+	});
+	h.spawned[0].child.emitEvent({
+		id: "alice-real-comment",
+		type: EVENT_COMMENT_CREATED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/issues/comments/99" },
+	});
+	await flushMicrotasks();
+	assert.equal(h.sentMessages.length, 1);
 
 	// 3) Agent replies to a review comment -> confirmed self-author review echo is suppressed,
 	// while another user's comment or an unknown-author fetch failure is NEVER suppressed.
@@ -1001,7 +1032,7 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52/reviews/1" },
 	});
 	await flushMicrotasks();
-	assert.equal(h.sentMessages.length, 0);
+	assert.equal(h.sentMessages.length, 1);
 
 	await h.emit("tool_result", {
 		toolName: "bash",
@@ -1020,7 +1051,7 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 		data: { api_url: "https://api.github.com/repos/alice/demo/issues/comments/3" },
 	});
 	await flushMicrotasks();
-	assert.equal(h.sentMessages.length, 2);
+	assert.equal(h.sentMessages.length, 3);
 
 	// 4) Unrelated human review while bot review is running still wakes, and does NOT block
 	// subsequent clean bot review completion!
@@ -1030,7 +1061,7 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52/reviews/human" },
 	});
 	await flushMicrotasks();
-	assert.equal(h.sentMessages.length, 3);
+	assert.equal(h.sentMessages.length, 4);
 
 	// 5) Bounded review monitor sees bot finish clean (THUMBS_UP / completed) -> updates footer to `ready` and wakes once!
 	snapshot = {
@@ -1040,9 +1071,9 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	};
 	await new Promise((resolve) => setTimeout(resolve, 90));
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · ready`)}`);
-	assert.equal(h.sentMessages.length, 4);
-	assert.equal(h.sentMessages[3].message.details.cleanReview, true);
-	assert.match(h.sentMessages[3].message.content, /Automated review completed with no findings/);
+	assert.equal(h.sentMessages.length, 5);
+	assert.equal(h.sentMessages[4].message.details.cleanReview, true);
+	assert.match(h.sentMessages[4].message.content, /Automated review completed with no findings/);
 
 	// Timer stopped after clean completion: snapshotCalls should not keep growing.
 	const callsAfterClean = snapshotCalls;
@@ -1068,7 +1099,7 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	// Bounded monitor actually ran probes (more than just the single head-change refresh)
 	// and did NOT falsely announce clean from the stale thumbs-up.
 	assert.ok(snapshotCalls >= callsBeforePush + 2);
-	assert.equal(h.sentMessages.length, 4);
+	assert.equal(h.sentMessages.length, 5);
 
 	// 7) Real bot review finding wakes with pre-fetched inline comment content and updates footer badge.
 	snapshot = { ...snapshot, unresolvedThreads: 1, botApprovedClean: false };
@@ -1078,9 +1109,9 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52/reviews/2" },
 	});
 	await flushMicrotasks();
-	assert.equal(h.sentMessages.length, 5);
-	assert.match(h.sentMessages[4].message.content, /index\.ts:42:/);
-	assert.match(h.sentMessages[4].message.content, /Check null\./);
+	assert.equal(h.sentMessages.length, 6);
+	assert.match(h.sentMessages[5].message.content, /index\.ts:42:/);
+	assert.match(h.sentMessages[5].message.content, /Check null\./);
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · 1 comment`)}`);
 
 	// 8) head.changed refreshes state quietly without waking the model.
@@ -1091,7 +1122,7 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52" },
 	});
 	await flushMicrotasks();
-	assert.equal(h.sentMessages.length, 5);
+	assert.equal(h.sentMessages.length, 6);
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · ci …`)}`);
 
 	await h.emit("session_shutdown");

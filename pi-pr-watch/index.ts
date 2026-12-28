@@ -610,8 +610,31 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			latestCtx = null;
 		});
 
+		pi.on("tool_call", async (event, ctx) => {
+			latestCtx = ctx;
+			if (baseToolName(event.toolName) !== "bash") return undefined;
+			const command = extractBashCommand(event.input);
+			if (!command) return undefined;
+			for (const action of detectPrActionCommands(command)) {
+				manager.recordAgentAction(action.kind, action.prNumber, {
+					toolCallId: event.toolCallId,
+					pending: true,
+				});
+			}
+			return undefined;
+		});
+
+		pi.on("tool_execution_end", async (event) => {
+			if (event.toolCallId) {
+				manager.settleAgentActions(event.toolCallId, !event.isError);
+			}
+		});
+
 		pi.on("tool_result", async (event, ctx) => {
 			latestCtx = ctx;
+			if (event.toolCallId) {
+				manager.settleAgentActions(event.toolCallId, !event.isError);
+			}
 			if (event.isError) return undefined;
 			if (baseToolName(event.toolName) !== "bash") return undefined;
 
@@ -622,8 +645,11 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				refreshBranchPr(ctx);
 			}
 
-			for (const action of detectPrActionCommands(command)) {
-				manager.recordAgentAction(action.kind, action.prNumber);
+			// Fallback when a host/test emits tool_result directly without a preceding tool_call.
+			if (!event.toolCallId) {
+				for (const action of detectPrActionCommands(command)) {
+					manager.recordAgentAction(action.kind, action.prNumber);
+				}
 			}
 
 			const kind = detectPrCommand(command);

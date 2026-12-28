@@ -127,6 +127,9 @@ interface RecordedAgentAction {
 	kind: PrAgentActionKind;
 	prNumber?: number;
 	at: number;
+	/** Tool call ID while the bash command is still running (exempt from TTL until settled). */
+	toolCallId?: string;
+	pending?: boolean;
 }
 
 interface ActiveWatch {
@@ -436,17 +439,52 @@ export class PrWatchManager {
 
 	/**
 	 * Record an agent-initiated PR mutation from this session so its webhook
-	 * echo arriving within SELF_ACTION_TTL_MS is suppressed instead of looping.
+	 * echo is suppressed instead of looping.
+	 *
+	 * Pass `{ toolCallId, pending: true }` on `tool_call` so echoes arriving
+	 * before a chained bash command finishes are still matched; then call
+	 * `settleAgentActions(toolCallId, succeeded)` on `tool_result` / `tool_execution_end`.
 	 */
-	recordAgentAction(kind: PrAgentActionKind, prNumber?: number): void {
+	recordAgentAction(
+		kind: PrAgentActionKind,
+		prNumber?: number,
+		opts?: { toolCallId?: string; pending?: boolean },
+	): void {
 		const timestamp = this.now();
 		this.pruneRecentActions(timestamp);
-		this.recentActions.push({ kind, prNumber, at: timestamp });
+		this.recentActions.push({
+			kind,
+			prNumber,
+			at: timestamp,
+			toolCallId: opts?.toolCallId,
+			pending: opts?.pending ?? false,
+		});
+	}
+
+	/**
+	 * Finalize pending actions recorded for `toolCallId`: on success, start
+	 * their post-completion TTL window; on failure/abort, discard unconsumed ones.
+	 */
+	settleAgentActions(toolCallId: string, succeeded: boolean): void {
+		const timestamp = this.now();
+		for (let i = this.recentActions.length - 1; i >= 0; i--) {
+			const entry = this.recentActions[i];
+			if (entry.toolCallId !== toolCallId) continue;
+			if (!succeeded) {
+				this.recentActions.splice(i, 1);
+			} else {
+				entry.pending = false;
+				entry.at = timestamp;
+				entry.toolCallId = undefined;
+			}
+		}
+		this.pruneRecentActions(timestamp);
 	}
 
 	private pruneRecentActions(nowMs: number): void {
 		for (let i = this.recentActions.length - 1; i >= 0; i--) {
-			if (nowMs - this.recentActions[i].at > SELF_ACTION_TTL_MS) {
+			const entry = this.recentActions[i];
+			if (!entry.pending && nowMs - entry.at > SELF_ACTION_TTL_MS) {
 				this.recentActions.splice(i, 1);
 			}
 		}
