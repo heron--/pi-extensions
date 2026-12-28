@@ -24,6 +24,40 @@ export interface PullRequestRef {
 	short: string;
 }
 
+export interface ReviewInlineComment {
+	path?: string;
+	line?: number;
+	author?: string;
+	body: string;
+}
+
+export interface FailedCheckRun {
+	name: string;
+	conclusion?: string;
+	detailsUrl?: string;
+}
+
+export type EventDetail =
+	| {
+			kind: "comment";
+			author?: string;
+			body: string;
+			htmlUrl?: string;
+	  }
+	| {
+			kind: "review";
+			author?: string;
+			state?: string;
+			body?: string;
+			htmlUrl?: string;
+			comments: ReviewInlineComment[];
+	  }
+	| {
+			kind: "check_suite";
+			conclusion?: string;
+			failedRuns: FailedCheckRun[];
+	  };
+
 export interface PullRequestEvent {
 	id?: string;
 	type: string;
@@ -32,6 +66,7 @@ export interface PullRequestEvent {
 	subject?: string;
 	apiUrl?: string;
 	conclusion?: string;
+	detail?: EventDetail;
 	raw: Record<string, unknown>;
 }
 
@@ -39,6 +74,24 @@ export interface PullRequestStateSummary {
 	state?: string;
 	merged?: boolean;
 	draft?: boolean;
+}
+
+export interface PullRequestSnapshot extends PullRequestStateSummary {
+	mergeable?: string;
+	mergeStateStatus?: string;
+	reviewDecision?: string;
+	headRefOid?: string;
+	checkRollup?: string;
+	unresolvedThreads?: number;
+	reviewInProgress?: boolean;
+	botApprovedClean?: boolean;
+	botHasUnresolvedFindings?: boolean;
+}
+
+export interface BotReviewState {
+	running: boolean;
+	completedClean: boolean;
+	hasUnresolvedFindings: boolean;
 }
 
 const GITHUB_PR_URL_EXACT = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/[^?#\s]*)?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i;
@@ -279,11 +332,248 @@ export function isPassingCheckConclusion(conclusion: string | undefined): boolea
 	return typeof conclusion === "string" && PASSING_CHECK_CONCLUSIONS.has(conclusion.toLowerCase());
 }
 
+export type PrAgentActionKind = "state" | "comment" | "review";
+
+const ACTION_PREFIX = `(?:^|[;&|(\\n]|\\$\\()\\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)|(?:env|command)\\s+)*`;
+const ACTION_STATE_RE = new RegExp(`${ACTION_PREFIX}gh\\s+pr\\s+(?:ready|edit)\\b`);
+const ACTION_COMMENT_RE = new RegExp(
+	`${ACTION_PREFIX}(?:gh\\s+(?:pr|issue)\\s+comment\\b|gh\\s+api\\b[^\\n;&|]*/issues/\\d+/comments\\b)`,
+);
+const ACTION_REVIEW_RE = new RegExp(
+	`${ACTION_PREFIX}(?:gh\\s+pr\\s+review\\b|gh\\s+api\\b[^\\n;&|]*/pulls/\\d+/(?:reviews|comments/\\d+/replies)\\b)`,
+);
+const GH_API_MUTATING_FLAG_RE = /(?:^|\s)(?:-f|-F|--field|--raw-field|--input|-X\s*POST|--method[=\s]+POST)\b/;
+
+/** Identify an agent-initiated PR action whose webhook echo should not re-wake the model. */
+export function detectPrActionCommand(command: string): PrAgentActionKind | null {
+	const stripped = stripShellQuotesAndComments(command);
+	if (ACTION_REVIEW_RE.test(stripped)) {
+		// Read-only `gh api .../reviews` without POST/field flags does not emit an event.
+		if (/\bgh\s+api\b/.test(stripped) && !/\bgh\s+pr\s+review\b/.test(stripped) && !GH_API_MUTATING_FLAG_RE.test(stripped)) {
+			return null;
+		}
+		return "review";
+	}
+	if (ACTION_COMMENT_RE.test(stripped)) {
+		if (/\bgh\s+api\b/.test(stripped) && !/\bgh\s+(?:pr|issue)\s+comment\b/.test(stripped) && !GH_API_MUTATING_FLAG_RE.test(stripped)) {
+			return null;
+		}
+		return "comment";
+	}
+	if (ACTION_STATE_RE.test(stripped)) return "state";
+	return null;
+}
+
+/** Extract an explicit PR number mentioned in a `gh` command, if any. */
+export function extractActionPrNumber(command: string): number | undefined {
+	const urls = extractPullRequestUrls(command);
+	if (urls.length > 0) return urls[urls.length - 1].number;
+
+	const apiMatch = command.match(/\/(?:pulls|issues)\/(\d+)\b/);
+	if (apiMatch) return Number.parseInt(apiMatch[1], 10);
+
+	const stripped = stripShellQuotesAndComments(command);
+	const cliMatch = stripped.match(/\bgh\s+(?:pr|issue)\s+(?:ready|edit|comment|review)\s+#?(\d+)\b/);
+	if (cliMatch) return Number.parseInt(cliMatch[1], 10);
+	return undefined;
+}
+
+/** Whether a GitHub username belongs to an automated bot account. */
+export function isBotAuthor(author: string | undefined): boolean {
+	if (!author) return false;
+	const lower = author.toLowerCase();
+	return lower.endsWith("[bot]") || lower === "chatgpt-codex-connector";
+}
+
+const CODEX_STATE_RE = /<!--\s*codex-review-state:v\d+\s+(\{[\s\S]*?\})\s*-->/;
+
+/** Parse structured review-bot summary comments (such as Codex's review state marker). */
+export function parseBotReviewState(
+	comments: ReadonlyArray<{ body?: string }>,
+	headRefOid?: string,
+): BotReviewState {
+	let running = false;
+	let completedClean = false;
+	let hasUnresolvedFindings = false;
+
+	for (const comment of comments) {
+		const body = comment.body;
+		if (!body) continue;
+		const match = body.match(CODEX_STATE_RE);
+		if (!match) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(match[1]);
+		} catch {
+			continue;
+		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+
+		let sawRunning = false;
+		let sawCompleted = false;
+		let sawUnresolved = false;
+		let sawAnyFindings = false;
+
+		for (const section of Object.values(parsed as Record<string, unknown>)) {
+			if (!section || typeof section !== "object" || Array.isArray(section)) continue;
+			const entry = section as {
+				status?: unknown;
+				commit_sha?: unknown;
+				has_any_findings?: unknown;
+				has_unresolved_findings?: unknown;
+			};
+			if (typeof entry.status !== "string" || !entry.status) continue;
+			if (
+				headRefOid &&
+				typeof entry.commit_sha === "string" &&
+				entry.commit_sha &&
+				!headRefOid.toLowerCase().startsWith(entry.commit_sha.toLowerCase()) &&
+				!entry.commit_sha.toLowerCase().startsWith(headRefOid.toLowerCase())
+			) {
+				continue;
+			}
+			const status = entry.status.toLowerCase();
+			if (status === "running" || status === "in_progress" || status === "pending") {
+				sawRunning = true;
+			} else if (status === "completed") {
+				sawCompleted = true;
+				if (entry.has_unresolved_findings === true) sawUnresolved = true;
+				else if (entry.has_unresolved_findings !== false && entry.has_any_findings === true) sawAnyFindings = true;
+			}
+		}
+
+		if (sawRunning) running = true;
+		if (sawUnresolved) hasUnresolvedFindings = true;
+		if (sawCompleted && !sawRunning && !sawUnresolved && !sawAnyFindings) {
+			completedClean = true;
+		}
+	}
+
+	return { running, completedClean, hasUnresolvedFindings };
+}
+
+/** Whether a pre-fetched comment is purely a bot "review running" placeholder. */
+export function isReviewRunningPlaceholder(detail: EventDetail | undefined): boolean {
+	if (!detail || detail.kind !== "comment") return false;
+	const state = parseBotReviewState([{ body: detail.body }]);
+	if (state.running && !state.hasUnresolvedFindings && !state.completedClean) return true;
+	if (
+		/<!--\s*codex-pull-request-review-summary\s*-->/.test(detail.body) &&
+		/\bRunning\b/i.test(detail.body) &&
+		!/\bCompleted\b/i.test(detail.body)
+	) {
+		return true;
+	}
+	return false;
+}
+
+/** Build a normalized PullRequestSnapshot from a GitHub GraphQL pullRequest node. */
+export function buildPrSnapshot(raw: unknown): PullRequestSnapshot | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const pr = raw as Record<string, unknown>;
+	const rawState = typeof pr.state === "string" ? pr.state.toLowerCase() : undefined;
+	const merged = pr.merged === true || rawState === "merged";
+	const state = merged ? "closed" : rawState;
+	const draft = typeof pr.isDraft === "boolean" ? pr.isDraft : typeof pr.draft === "boolean" ? pr.draft : undefined;
+	const mergeable = typeof pr.mergeable === "string" ? pr.mergeable.toUpperCase() : undefined;
+	const mergeStateStatus = typeof pr.mergeStateStatus === "string" ? pr.mergeStateStatus.toUpperCase() : undefined;
+	const reviewDecision = typeof pr.reviewDecision === "string" ? pr.reviewDecision.toUpperCase() : undefined;
+	const headRefOid = typeof pr.headRefOid === "string" && pr.headRefOid ? pr.headRefOid : undefined;
+
+	let unresolvedThreads: number | undefined;
+	const threadNodes = (pr.reviewThreads as { nodes?: unknown } | undefined)?.nodes;
+	if (Array.isArray(threadNodes)) {
+		unresolvedThreads = threadNodes.filter((node) => {
+			if (!node || typeof node !== "object") return false;
+			const t = node as { isResolved?: unknown; isOutdated?: unknown };
+			return t.isResolved === false && t.isOutdated !== true;
+		}).length;
+	}
+
+	let checkRollup: string | undefined;
+	const commitNodes = (pr.commits as { nodes?: unknown } | undefined)?.nodes;
+	if (Array.isArray(commitNodes) && commitNodes.length > 0) {
+		const lastCommit = commitNodes[commitNodes.length - 1] as {
+			commit?: { statusCheckRollup?: { state?: unknown } | null };
+		};
+		const rollupState = lastCommit?.commit?.statusCheckRollup?.state;
+		if (typeof rollupState === "string" && rollupState) checkRollup = rollupState.toUpperCase();
+	}
+
+	let hasEyes = false;
+	let hasThumbsUp = false;
+	const reactionNodes = (pr.reactions as { nodes?: unknown } | undefined)?.nodes;
+	if (Array.isArray(reactionNodes)) {
+		for (const node of reactionNodes) {
+			if (!node || typeof node !== "object") continue;
+			const content = (node as { content?: unknown }).content;
+			if (content === "EYES") hasEyes = true;
+			if (content === "THUMBS_UP") hasThumbsUp = true;
+		}
+	}
+
+	const commentNodes = (pr.comments as { nodes?: unknown } | undefined)?.nodes;
+	const commentList = Array.isArray(commentNodes)
+		? commentNodes.filter((n): n is { body?: string } => typeof n === "object" && n !== null)
+		: [];
+	const botState = parseBotReviewState(commentList, headRefOid);
+
+	const reviewInProgress = botState.running || hasEyes;
+	const botApprovedClean = !reviewInProgress && (botState.completedClean || (!botState.hasUnresolvedFindings && hasThumbsUp));
+
+	return {
+		state,
+		merged,
+		draft,
+		mergeable,
+		mergeStateStatus,
+		reviewDecision,
+		headRefOid,
+		checkRollup,
+		unresolvedThreads,
+		reviewInProgress,
+		botApprovedClean,
+		botHasUnresolvedFindings: botState.hasUnresolvedFindings,
+	};
+}
+
+/**
+ * Compact 1-cell-safe state badge for the footer (e.g. `draft`, `conflict`,
+ * `ci ✗`, `2 comments`, `reviewing`, `ci …`, `ready`), or undefined when
+ * neutral/unknown.
+ */
+export function formatPrStateBadge(snapshot: PullRequestSnapshot | undefined): string | undefined {
+	if (!snapshot) return undefined;
+	if (snapshot.merged) return "merged";
+	if (snapshot.state?.toLowerCase() === "closed") return "closed";
+	if (snapshot.draft) return "draft";
+	if (snapshot.mergeable === "CONFLICTING" || snapshot.mergeStateStatus === "DIRTY") return "conflict";
+	if (snapshot.checkRollup === "FAILURE" || snapshot.checkRollup === "ERROR") return "ci ✗";
+	if (typeof snapshot.unresolvedThreads === "number" && snapshot.unresolvedThreads > 0) {
+		return snapshot.unresolvedThreads === 1 ? "1 comment" : `${snapshot.unresolvedThreads} comments`;
+	}
+	if (snapshot.reviewDecision === "CHANGES_REQUESTED") return "changes requested";
+	if (snapshot.botHasUnresolvedFindings) return "review findings";
+	if (snapshot.reviewInProgress) return "reviewing";
+	if (snapshot.checkRollup === "PENDING" || snapshot.checkRollup === "EXPECTED") return "ci …";
+
+	const checksOk = !snapshot.checkRollup || snapshot.checkRollup === "SUCCESS";
+	const noBlockingReview = snapshot.reviewDecision !== "REVIEW_REQUIRED" && snapshot.reviewDecision !== "CHANGES_REQUESTED";
+	if (
+		snapshot.mergeStateStatus === "CLEAN" ||
+		(checksOk && noBlockingReview && (snapshot.reviewDecision === "APPROVED" || snapshot.botApprovedClean))
+	) {
+		return "ready";
+	}
+	return undefined;
+}
+
 /** Whether a single CloudEvent should wake the agent turn. */
 export function shouldWakeForEvent(
 	event: PullRequestEvent,
 	config: Pick<PrWatchConfig, "wakeOnPassingChecks">,
 ): boolean {
+	if (event.type === EVENT_HEAD_CHANGED) return false;
 	if (event.type === EVENT_CHECK_SUITE_STATUS_CHANGED) {
 		if (!config.wakeOnPassingChecks && isPassingCheckConclusion(event.conclusion)) {
 			return false;
@@ -296,37 +586,97 @@ export function shouldWakeForEvent(
 export function describeEvent(event: PullRequestEvent): string {
 	const name = shortEventType(event.type);
 	if (event.type === EVENT_CHECK_SUITE_STATUS_CHANGED && event.conclusion) {
-		return `${name} (${event.conclusion})`;
+		const failedCount = event.detail?.kind === "check_suite" ? event.detail.failedRuns.length : 0;
+		return failedCount > 0 ? `${name} (${event.conclusion}, ${failedCount} failed)` : `${name} (${event.conclusion})`;
+	}
+	if (event.detail?.kind === "review") {
+		const parts = [name];
+		if (event.detail.author) parts.push(`by ${event.detail.author}`);
+		if (event.detail.state) parts.push(`[${event.detail.state.toLowerCase()}]`);
+		if (event.detail.comments.length > 0) {
+			parts.push(`(${event.detail.comments.length} inline ${event.detail.comments.length === 1 ? "comment" : "comments"})`);
+		}
+		return parts.join(" ");
+	}
+	if (event.detail?.kind === "comment" && event.detail.author) {
+		return `${name} by ${event.detail.author}`;
 	}
 	return name;
 }
 
-export function describePrState(state: PullRequestStateSummary | undefined): string | undefined {
+export function describePrState(state: PullRequestStateSummary | PullRequestSnapshot | undefined): string | undefined {
 	if (!state) return undefined;
 	if (state.merged) return "merged";
 	if (state.state?.toLowerCase() === "closed") return "closed";
-	if (state.state?.toLowerCase() === "open") return state.draft ? "open (draft)" : "open (ready)";
+	const badge = formatPrStateBadge(state as PullRequestSnapshot);
+	if (state.state?.toLowerCase() === "open") {
+		if (state.draft) return "open (draft)";
+		if (badge === "ready") return "open · ready to merge";
+		if (badge) return `open · ${badge}`;
+		return "open (ready)";
+	}
 	return state.state;
 }
 
 /**
  * Format a batch of GitHub Event Stream notifications as the message delivered
- * to the agent when its turn is triggered.
+ * to the agent when its turn is triggered, inlining any pre-fetched content.
  */
 export function formatEventBatchMessage(
 	pr: PullRequestRef,
 	events: PullRequestEvent[],
-	options?: { prState?: PullRequestStateSummary; stoppedReason?: string },
+	options?: { prState?: PullRequestSnapshot; stoppedReason?: string },
 ): string {
 	const lines: string[] = [
 		`[pi-pr-watch] GitHub event stream update for ${pr.short} (${pr.url}):`,
 	];
 
+	let missingDetails = false;
 	for (const event of events) {
 		const parts = [`- ${describeEvent(event)}`];
-		if (event.apiUrl) parts.push(`api_url: ${event.apiUrl}`);
+		if (!event.detail && event.apiUrl) parts.push(`api_url: ${event.apiUrl}`);
 		if (event.time) parts.push(`at ${event.time}`);
 		lines.push(parts.join(" | "));
+
+		if (event.detail?.kind === "comment") {
+			lines.push(`  Author: ${event.detail.author ?? "unknown"}`);
+			if (event.detail.htmlUrl) lines.push(`  URL: ${event.detail.htmlUrl}`);
+			lines.push("  Comment:");
+			for (const bodyLine of event.detail.body.trim().split(/\r?\n/)) {
+				lines.push(`    ${bodyLine}`);
+			}
+		} else if (event.detail?.kind === "review") {
+			lines.push(`  Reviewer: ${event.detail.author ?? "unknown"} | State: ${event.detail.state ?? "unknown"}`);
+			if (event.detail.htmlUrl) lines.push(`  URL: ${event.detail.htmlUrl}`);
+			if (event.detail.body?.trim()) {
+				lines.push("  Review body:");
+				for (const bodyLine of event.detail.body.trim().split(/\r?\n/)) {
+					lines.push(`    ${bodyLine}`);
+				}
+			}
+			if (event.detail.comments.length > 0) {
+				lines.push(`  Inline comments (${event.detail.comments.length}):`);
+				for (const comment of event.detail.comments) {
+					const loc = comment.path ? (comment.line ? `${comment.path}:${comment.line}` : comment.path) : "PR";
+					lines.push(`  - ${loc}:`);
+					for (const bodyLine of comment.body.trim().split(/\r?\n/)) {
+						lines.push(`      ${bodyLine}`);
+					}
+				}
+			}
+		} else if (event.detail?.kind === "check_suite") {
+			if (event.detail.failedRuns.length > 0) {
+				lines.push("  Failing checks:");
+				for (const run of event.detail.failedRuns) {
+					const suffix = run.detailsUrl ? ` (${run.detailsUrl})` : "";
+					lines.push(`  - ${run.name}: ${run.conclusion ?? "failed"}${suffix}`);
+				}
+			} else if (event.apiUrl) {
+				missingDetails = true;
+			}
+		} else if (event.type !== EVENT_STATE_CHANGED && event.apiUrl) {
+			missingDetails = true;
+		}
 	}
 
 	const stateText = describePrState(options?.prState);
@@ -337,13 +687,25 @@ export function formatEventBatchMessage(
 		lines.push(options.stoppedReason);
 	}
 
-	lines.push(
-		"GitHub Event Streams delivers thin events — inspect the listed api_url with `gh api` (or run `gh pr view` / `gh pr checks`) to see the full details before acting.",
-	);
+	if (missingDetails) {
+		lines.push(
+			"Some event payloads were not pre-fetched — inspect any listed api_url with `gh api` (or run `gh pr view` / `gh pr checks`) if needed.",
+		);
+	}
 	lines.push(
 		"If an event was triggered by your own recent action and requires no further work, note it briefly and stop without posting another comment.",
 	);
 
+	return lines.join("\n");
+}
+
+/** Format a wake message when a reaction-only/comment-edit automated review finishes with no findings. */
+export function formatCleanReviewMessage(pr: PullRequestRef, snapshot: PullRequestSnapshot): string {
+	const stateText = describePrState(snapshot);
+	const lines = [
+		`[pi-pr-watch] Automated review completed with no findings on ${pr.short} (${pr.url}).`,
+	];
+	if (stateText) lines.push(`Current PR state: ${stateText}.`);
 	return lines.join("\n");
 }
 

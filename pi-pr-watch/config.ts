@@ -14,11 +14,14 @@ export const DEFAULT_AUTO_WATCH = true;
 export const DEFAULT_TIMEOUT = "4h";
 export const DEFAULT_WAKE_ON_PASSING_CHECKS = false;
 export const DEFAULT_DEBOUNCE_MS = 1_500;
+export const DEFAULT_REVIEW_CHECK_INTERVAL_MS = 30_000;
+export const DEFAULT_REVIEW_CHECK_MAX_ATTEMPTS = 10;
 
 export const DEFAULT_EVENTS = [
 	"com.github.pull_request.review.submitted.v1",
 	"com.github.pull_request.comment.created.v1",
 	"com.github.pull_request.state.changed.v1",
+	"com.github.pull_request.head.changed.v1",
 	"com.github.pull_request.merge_conflict.v1",
 	"com.github.pull_request.check_suite.status.changed.v1",
 ] as const;
@@ -43,6 +46,10 @@ export interface PrWatchConfig {
 	wakeOnPassingChecks: boolean;
 	/** Coalesce events arriving within this window (ms) into one message. */
 	debounceMs: number;
+	/** Interval (ms) between bounded state checks while a bot review is actively running. 0 disables. */
+	reviewCheckIntervalMs: number;
+	/** Maximum bounded checks per in-progress review before stopping. */
+	reviewCheckMaxAttempts: number;
 }
 
 export function defaultConfig(): PrWatchConfig {
@@ -56,6 +63,8 @@ export function defaultConfig(): PrWatchConfig {
 		timeout: DEFAULT_TIMEOUT,
 		wakeOnPassingChecks: DEFAULT_WAKE_ON_PASSING_CHECKS,
 		debounceMs: DEFAULT_DEBOUNCE_MS,
+		reviewCheckIntervalMs: DEFAULT_REVIEW_CHECK_INTERVAL_MS,
+		reviewCheckMaxAttempts: DEFAULT_REVIEW_CHECK_MAX_ATTEMPTS,
 	};
 }
 
@@ -155,6 +164,32 @@ export function parsePrWatchConfig(raw: unknown, home: string = homedir()): { co
 			config.debounceMs = Math.round(raw.debounceMs);
 		} else {
 			problems.push('"debounceMs" must be a number between 0 and 60000');
+		}
+	}
+
+	if (raw.reviewCheckIntervalMs !== undefined) {
+		if (
+			typeof raw.reviewCheckIntervalMs === "number" &&
+			Number.isFinite(raw.reviewCheckIntervalMs) &&
+			raw.reviewCheckIntervalMs >= 0 &&
+			raw.reviewCheckIntervalMs <= 600_000
+		) {
+			config.reviewCheckIntervalMs = Math.round(raw.reviewCheckIntervalMs);
+		} else {
+			problems.push('"reviewCheckIntervalMs" must be a number between 0 and 600000');
+		}
+	}
+
+	if (raw.reviewCheckMaxAttempts !== undefined) {
+		if (
+			typeof raw.reviewCheckMaxAttempts === "number" &&
+			Number.isInteger(raw.reviewCheckMaxAttempts) &&
+			raw.reviewCheckMaxAttempts >= 0 &&
+			raw.reviewCheckMaxAttempts <= 60
+		) {
+			config.reviewCheckMaxAttempts = raw.reviewCheckMaxAttempts;
+		} else {
+			problems.push('"reviewCheckMaxAttempts" must be an integer between 0 and 60');
 		}
 	}
 

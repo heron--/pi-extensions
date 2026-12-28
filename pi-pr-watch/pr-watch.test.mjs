@@ -23,12 +23,19 @@ import {
 import {
 	EVENT_CHECK_SUITE_STATUS_CHANGED,
 	EVENT_COMMENT_CREATED,
+	EVENT_HEAD_CHANGED,
 	EVENT_REVIEW_SUBMITTED,
 	EVENT_STATE_CHANGED,
+	buildPrSnapshot,
+	detectPrActionCommand,
 	detectPrCommand,
+	extractActionPrNumber,
 	extractPrFromCommandResult,
 	formatEventBatchMessage,
+	formatPrStateBadge,
+	isReviewRunningPlaceholder,
 	makePullRequestRef,
+	parseBotReviewState,
 	parseCloudEventLine,
 	parsePullRequestUrl,
 	shouldWakeForEvent,
@@ -303,6 +310,115 @@ test("CloudEvent parsing and check-suite wake filtering work as documented", () 
 	assert.match(msg, /review\.submitted/);
 	assert.match(msg, /check_suite\.status\.changed \(failure\)/);
 	assert.match(msg, /gh api/);
+
+	const enrichedReview = {
+		...review,
+		detail: {
+			kind: "review",
+			author: "chatgpt-codex-connector[bot]",
+			state: "COMMENTED",
+			body: "One small finding",
+			comments: [{ path: "src/app.ts", line: 12, body: "Avoid shadowing `x`." }],
+		},
+	};
+	const enrichedMsg = formatEventBatchMessage(makePullRequestRef("alice", "demo", 42), [enrichedReview]);
+	assert.match(enrichedMsg, /Reviewer: chatgpt-codex-connector\[bot\] \| State: COMMENTED/);
+	assert.match(enrichedMsg, /src\/app\.ts:12:/);
+	assert.match(enrichedMsg, /Avoid shadowing `x`/);
+	assert.doesNotMatch(enrichedMsg, /Some event payloads were not pre-fetched/);
+});
+
+test("bot review state, GraphQL snapshot parsing, and compact footer badges cover every PR state", () => {
+	const runningBody =
+		'<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"abc1234","has_any_findings":null,"has_unresolved_findings":null,"status":"running"}} -->';
+	const cleanBody =
+		'<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"abc1234","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"}} -->';
+
+	assert.equal(isReviewRunningPlaceholder({ kind: "comment", author: "chatgpt-codex-connector[bot]", body: runningBody }), true);
+	assert.equal(isReviewRunningPlaceholder({ kind: "comment", author: "chatgpt-codex-connector[bot]", body: cleanBody }), false);
+	assert.deepEqual(parseBotReviewState([{ body: runningBody }], "abc1234567"), {
+		running: true,
+		completedClean: false,
+		hasUnresolvedFindings: false,
+	});
+	// Stale commit SHA does not match a newer headRefOid.
+	assert.deepEqual(parseBotReviewState([{ body: cleanBody }], "deadbeef"), {
+		running: false,
+		completedClean: false,
+		hasUnresolvedFindings: false,
+	});
+
+	const baseNode = {
+		state: "OPEN",
+		isDraft: false,
+		merged: false,
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "CLEAN",
+		reviewDecision: null,
+		headRefOid: "abc1234567",
+		reviewThreads: { nodes: [] },
+		commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+		reactions: { nodes: [{ content: "THUMBS_UP" }] },
+		comments: { nodes: [{ body: cleanBody }] },
+	};
+
+	const readySnap = buildPrSnapshot(baseNode);
+	assert.equal(readySnap?.botApprovedClean, true);
+	assert.equal(formatPrStateBadge(readySnap), "ready");
+
+	assert.equal(formatPrStateBadge(buildPrSnapshot({ ...baseNode, isDraft: true })), "draft");
+	assert.equal(formatPrStateBadge(buildPrSnapshot({ ...baseNode, mergeable: "CONFLICTING" })), "conflict");
+	assert.equal(
+		formatPrStateBadge(buildPrSnapshot({ ...baseNode, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE" } } }] } })),
+		"ci ✗",
+	);
+	assert.equal(
+		formatPrStateBadge(
+			buildPrSnapshot({
+				...baseNode,
+				reviewThreads: {
+					nodes: [
+						{ isResolved: false, isOutdated: false },
+						{ isResolved: true, isOutdated: false },
+						{ isResolved: false, isOutdated: false },
+					],
+				},
+			}),
+		),
+		"2 comments",
+	);
+	assert.equal(
+		formatPrStateBadge(
+			buildPrSnapshot({
+				...baseNode,
+				reactions: { nodes: [{ content: "EYES" }] },
+				comments: { nodes: [{ body: runningBody }] },
+			}),
+		),
+		"reviewing",
+	);
+	assert.equal(
+		formatPrStateBadge(
+			buildPrSnapshot({
+				...baseNode,
+				mergeStateStatus: "BLOCKED",
+				reactions: { nodes: [] },
+				comments: { nodes: [] },
+				commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+			}),
+		),
+		"ci …",
+	);
+});
+
+test("detectPrActionCommand recognizes mutating gh actions and ignores read-only gh api calls", () => {
+	assert.equal(detectPrActionCommand("gh pr ready 52"), "state");
+	assert.equal(extractActionPrNumber("gh pr ready 52"), 52);
+	assert.equal(detectPrActionCommand("gh pr comment 76 --body 'thanks'"), "comment");
+	assert.equal(detectPrActionCommand("gh api repos/o/r/pulls/76/comments/12/replies -f body='hi'"), "review");
+	assert.equal(extractActionPrNumber("gh api repos/o/r/pulls/76/comments/12/replies -f body='hi'"), 76);
+	assert.equal(detectPrActionCommand("gh api repos/o/r/pulls/76/reviews --jq '.[]'"), null);
+	assert.equal(detectPrActionCommand("gh api repos/o/r/issues/76/comments"), null);
 });
 
 test("auto-subscribes on gh pr create in scope, passes per-owner GH_TOKEN, and ignores out-of-scope PRs", async (t) => {
@@ -702,38 +818,201 @@ test("plain icon mode keeps Nerd Font glyphs out of status text", (t) => {
 	assert.equal(prWatchStatusText([], [sample[0].pr]), formatPrLink(sample[0].pr, "#42"));
 });
 
+test("pre-fetching, placeholder suppression, self-echo suppression, and bounded clean-review detection work end to end", async (t) => {
+	let snapshot = {
+		state: "open",
+		merged: false,
+		draft: false,
+		mergeable: "MERGEABLE",
+		mergeStateStatus: "CLEAN",
+		headRefOid: "sha-1",
+		unresolvedThreads: 0,
+		reviewInProgress: true,
+		botApprovedClean: false,
+		botHasUnresolvedFindings: false,
+	};
+	let snapshotCalls = 0;
+
+	const runningCommentBody =
+		'<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"sha-1","has_any_findings":null,"has_unresolved_findings":null,"status":"running"}} -->';
+
+	const h = createHarness({
+		config: {
+			owners: ["alice"],
+			reviewCheckIntervalMs: 30,
+			reviewCheckMaxAttempts: 5,
+		},
+		deps: {
+			fetchPrSnapshot: async () => {
+				snapshotCalls++;
+				return snapshot;
+			},
+			fetchEventDetail: async (event) => {
+				if (event.id === "placeholder-1") {
+					return { kind: "comment", author: "chatgpt-codex-connector[bot]", body: runningCommentBody };
+				}
+				if (event.id === "self-reply-1") {
+					return {
+						kind: "review",
+						author: "alice",
+						state: "COMMENTED",
+						comments: [{ path: "index.ts", line: 10, body: "Fixed" }],
+					};
+				}
+				if (event.id === "bot-finding-1") {
+					return {
+						kind: "review",
+						author: "chatgpt-codex-connector[bot]",
+						state: "COMMENTED",
+						body: "Found one issue",
+						comments: [{ path: "index.ts", line: 42, body: "Check null." }],
+					};
+				}
+				return undefined;
+			},
+		},
+	});
+	t.after(h.cleanup);
+
+	await h.emit("session_start", { reason: "startup" });
+	await h.command("watch-pr", "https://github.com/alice/demo/pull/52");
+	await flushMicrotasks();
+
+	const pr52 = makePullRequestRef("alice", "demo", 52);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · reviewing`)}`);
+
+	// 1) Bot "Review Summary: Running" placeholder comment is suppressed (no LLM turn).
+	h.spawned[0].child.emitEvent({
+		id: "placeholder-1",
+		type: EVENT_COMMENT_CREATED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/issues/comments/1" },
+	});
+	await flushMicrotasks();
+	assert.equal(h.sentMessages.length, 0);
+
+	// 2) Agent runs `gh pr ready 52` -> subsequent open state.changed self-echo is suppressed.
+	await h.emit("tool_result", {
+		toolName: "bash",
+		isError: false,
+		input: { command: "gh pr ready 52" },
+		content: [{ type: "text", text: "marked ready\n" }],
+	});
+	h.spawned[0].child.emitEvent({
+		id: "self-ready-1",
+		type: EVENT_STATE_CHANGED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52" },
+	});
+	await flushMicrotasks();
+	assert.equal(h.sentMessages.length, 0);
+
+	// 3) Agent replies to a review comment -> non-bot review echo suppressed, while bot review still wakes!
+	await h.emit("tool_result", {
+		toolName: "bash",
+		isError: false,
+		input: { command: "gh api repos/alice/demo/pulls/52/comments/9/replies -f body='Fixed'" },
+		content: [{ type: "text", text: "{}\n" }],
+	});
+	h.spawned[0].child.emitEvent({
+		id: "self-reply-1",
+		type: EVENT_REVIEW_SUBMITTED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52/reviews/1" },
+	});
+	await flushMicrotasks();
+	assert.equal(h.sentMessages.length, 0);
+
+	// 4) Bounded review monitor sees bot finish clean (THUMBS_UP / completed) -> updates footer to `ready` and wakes once!
+	snapshot = {
+		...snapshot,
+		reviewInProgress: false,
+		botApprovedClean: true,
+	};
+	await new Promise((resolve) => setTimeout(resolve, 90));
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · ready`)}`);
+	assert.equal(h.sentMessages.length, 1);
+	assert.equal(h.sentMessages[0].message.details.cleanReview, true);
+	assert.match(h.sentMessages[0].message.content, /Automated review completed with no findings/);
+
+	// Timer stopped after clean completion: snapshotCalls should not keep growing.
+	const callsAfterClean = snapshotCalls;
+	await new Promise((resolve) => setTimeout(resolve, 80));
+	assert.equal(snapshotCalls, callsAfterClean);
+
+	// 5) Real bot review finding wakes with pre-fetched inline comment content and updates footer badge.
+	snapshot = { ...snapshot, unresolvedThreads: 1, botApprovedClean: false };
+	h.spawned[0].child.emitEvent({
+		id: "bot-finding-1",
+		type: EVENT_REVIEW_SUBMITTED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52/reviews/2" },
+	});
+	await flushMicrotasks();
+	assert.equal(h.sentMessages.length, 2);
+	assert.match(h.sentMessages[1].message.content, /index\.ts:42:/);
+	assert.match(h.sentMessages[1].message.content, /Check null\./);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · 1 comment`)}`);
+
+	// 6) head.changed refreshes state quietly without waking the model.
+	snapshot = { ...snapshot, unresolvedThreads: 0, checkRollup: "PENDING" };
+	h.spawned[0].child.emitEvent({
+		id: "head-1",
+		type: EVENT_HEAD_CHANGED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52" },
+	});
+	await flushMicrotasks();
+	assert.equal(h.sentMessages.length, 2);
+	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · ci …`)}`);
+
+	await h.emit("session_shutdown");
+});
+
 test("PR event card fits every terminal width without overflowing", () => {
 	const theme = testTheme();
-	const details = {
-		pr: makePullRequestRef("alice", "very-long-repository-name", 42),
-		events: [
-			{
-				id: "1",
-				type: EVENT_REVIEW_SUBMITTED,
-				time: "2026-12-26T12:00:00Z",
-				apiUrl: "https://api.github.com/repos/alice/very-long-repository-name/pulls/42/reviews/123456789",
-				raw: {},
-			},
-			{
-				id: "2",
-				type: EVENT_COMMENT_CREATED,
-				apiUrl: "https://api.github.com/repos/alice/very-long-repository-name/issues/comments/987654321",
-				raw: {},
-			},
-		],
-		prState: { state: "open", merged: false, draft: false },
-	};
+	const cases = [
+		{
+			pr: makePullRequestRef("alice", "very-long-repository-name", 42),
+			events: [
+				{
+					id: "1",
+					type: EVENT_REVIEW_SUBMITTED,
+					time: "2026-12-26T12:00:00Z",
+					apiUrl: "https://api.github.com/repos/alice/very-long-repository-name/pulls/42/reviews/123456789",
+					detail: {
+						kind: "review",
+						author: "chatgpt-codex-connector[bot]",
+						state: "COMMENTED",
+						comments: [{ path: "src/very/deep/path/component.ts", line: 108, body: "Consider handling undefined input cleanly." }],
+					},
+					raw: {},
+				},
+				{
+					id: "2",
+					type: EVENT_COMMENT_CREATED,
+					apiUrl: "https://api.github.com/repos/alice/very-long-repository-name/issues/comments/987654321",
+					detail: { kind: "comment", author: "bob", body: "Looks great overall!" },
+					raw: {},
+				},
+			],
+			prState: { state: "open", merged: false, draft: false, unresolvedThreads: 1 },
+		},
+		{
+			pr: makePullRequestRef("alice", "demo", 52),
+			events: [],
+			prState: { state: "open", merged: false, draft: false, mergeStateStatus: "CLEAN", botApprovedClean: true },
+			cleanReview: true,
+		},
+	];
 
-	for (const expanded of [false, true]) {
-		const card = renderPrEventCard(details, expanded, theme, "Ctrl+O to expand");
-		for (const width of [14, 20, 40, 80, 120]) {
-			const lines = card.render(width);
-			assert.ok(lines.length >= 1);
-			for (const line of lines) {
-				assert.ok(
-					visibleWidth(line) <= width,
-					`width=${width} expanded=${expanded}: visibleWidth=${visibleWidth(line)} exceeded width`,
-				);
+	for (const details of cases) {
+		for (const expanded of [false, true]) {
+			const card = renderPrEventCard(details, expanded, theme, "Ctrl+O to expand");
+			for (const width of [14, 20, 40, 80, 120]) {
+				const lines = card.render(width);
+				assert.ok(lines.length >= 1);
+				for (const line of lines) {
+					assert.ok(
+						visibleWidth(line) <= width,
+						`width=${width} expanded=${expanded}: visibleWidth=${visibleWidth(line)} exceeded width`,
+					);
+				}
 			}
 		}
 	}

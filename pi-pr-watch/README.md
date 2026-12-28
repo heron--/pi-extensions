@@ -8,8 +8,8 @@ Requires GitHub CLI **2.105.0** or later (`gh event listen`) and an account with
 
 1. When a `bash` tool call runs `gh pr create` (or `gh pr ready`) and succeeds, the extension extracts the pull request URL, checks it against your configured scope, and spawns `gh event listen --resource <url> --follow` in the background.
 2. It appends a short note to the `gh pr create` tool result so the agent knows the stream is active and does not fall back to manual `sleep` polling.
-3. Incoming CloudEvents are deduplicated by event ID, coalesced across short bursts, and delivered as a custom message (`triggerTurn: true`, `deliverAs: "followUp"`) so the agent wakes when idle or after finishing its current turn.
-4. On `state.changed`, the extension checks the pull request's current state via `gh api` and stops watching automatically once the pull request is merged or closed.
+3. Incoming CloudEvents are deduplicated by event ID, coalesced across short bursts, and pre-fetched via `gh api` (inlining comment bodies, review bodies + inline diff comments, and failing check run names directly so the agent does not need follow-up `gh api` calls). Noisy bot `"Review Summary: Running"` placeholders and short-window self-echoes from the agent's own `gh pr ready`/`comment`/`review` commands are suppressed.
+4. On attach and on each event (including `head.changed`), the extension refreshes a compact PR state snapshot (`draft`, `conflict`, `ci ✗`, `N comments`, `reviewing`, `ci …`, `ready`) via GitHub GraphQL and stops watching automatically once the pull request is merged or closed. While an automated review is visibly in progress (`👀` reaction or `"status": "running"` summary comment), a bounded timer checks for reaction-only / comment-edit clean sign-offs (`👍` / `"completed"`) and wakes the session when the review finishes with no findings.
 5. Active watches are persisted as `pr-watch-state` session entries and automatically restored across `/reload`, session restarts/resumes, and `/tree` navigation (checking each pull request is still open before re-subscribing). If an active subscription fails unexpectedly, the error is reported to the session so the agent knows it is no longer subscribed. All listeners are terminated cleanly on shutdown.
 
 ## Commands
@@ -24,7 +24,7 @@ Requires GitHub CLI **2.105.0** or later (`gh event listen`) and an account with
 
 Tracked pull requests publish the `pr-watch` status key in `mdLink` blue with clickable OSC 8 links to each pull request:
 
-- Active Event Streams watches render as `● watching #42` (or `● watching #42 #43` when watching multiple).
+- A single active Event Streams watch renders with its live PR state when known: `● #42 · draft`, `● #42 · reviewing`, `● #42 · 2 comments`, `● #42 · ci ✗`, `● #42 · conflict`, `● #42 · ci …`, or `● #42 · ready` (or `● watching #42` while neutral/attaching; `● watching #42 #43` when watching multiple).
 - Pull requests without an Event Streams subscription — because the account lacks Event Streams access, the repo is outside `owners`/`paths` auto-watch scope, or an open PR already exists on the current branch — fall back to just `#42` (linked to the PR).
 
 In `pi-context-footer`, select it with `{ "status": "pr-watch", "color": "mdLink" }` (which can replace the built-in `"pull-request"` item).
@@ -62,7 +62,9 @@ Settings live in `~/.pi/agent/pi-pr-watch/config.json` (or `$PI_CODING_AGENT_DIR
 | `paths` | `[]` | Restrict auto-watch to repositories inside these directories (`~` expanded; linked git worktrees also match via their main checkout). Empty allows any path. |
 | `ghUser` | *(unset)* | `gh` account name passed to `gh auth token --user` so listeners authenticate via per-process `GH_TOKEN` without mutating global `gh auth switch`. |
 | `ghUsers` | `{}` | Per-owner `gh` account overrides (`{ "<owner>": "<gh-account>" }`). Takes precedence over `ghUser`. |
-| `events` | reviews, comments, state, conflicts, check suites | CloudEvent types passed to `gh event listen --event`. |
+| `events` | reviews, comments, state, head, conflicts, check suites | CloudEvent types passed to `gh event listen --event`. |
 | `timeout` | `"4h"` | Duration passed to `gh event listen --timeout` (`""` disables `--timeout`). |
 | `wakeOnPassingChecks` | `false` | When `false`, passing/neutral/skipped check suites notify quietly without waking the model; failing check suites always wake. |
 | `debounceMs` | `1500` | Window in milliseconds to coalesce bursts of events into one turn. |
+| `reviewCheckIntervalMs` | `30000` | Interval (ms) between bounded PR state checks while a bot review is actively running (`0` disables). |
+| `reviewCheckMaxAttempts` | `10` | Maximum bounded checks per in-progress review before stopping. |

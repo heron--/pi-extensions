@@ -14,15 +14,19 @@ import {
 	describeEvent,
 	describePrState,
 	detectBranchOrPrChangeCommand,
+	detectPrActionCommand,
 	detectPrCommand,
+	extractActionPrNumber,
 	extractPrFromCommandResult,
 	formatAutoSubscribeNote,
+	formatCleanReviewMessage,
 	formatEventBatchMessage,
+	formatPrStateBadge,
 	formatWatchErrorMessage,
 	parsePullRequestUrl,
 	type PullRequestEvent,
 	type PullRequestRef,
-	type PullRequestStateSummary,
+	type PullRequestSnapshot,
 } from "./events.ts";
 import { PrWatchManager, type WatchedPrInfo, type WatcherDeps } from "./watcher.ts";
 
@@ -44,8 +48,9 @@ const PAD_X = 1;
 export interface PrEventMessageDetails {
 	pr: PullRequestRef;
 	events: PullRequestEvent[];
-	prState?: PullRequestStateSummary;
+	prState?: PullRequestSnapshot;
 	stoppedReason?: string;
+	cleanReview?: boolean;
 }
 
 /** Wrap `label` in an OSC 8 terminal hyperlink pointing at `pr.url`. */
@@ -57,9 +62,10 @@ export function formatPrLink(pr: PullRequestRef, label: string): string {
  * Footer status text for active watches and link-only fallback PRs, with OSC 8
  * hyperlinks pointing at each PR, or undefined when no PRs are tracked.
  *
- * Active watches render as `<icon> watching #N`; PRs without an Event Streams
- * subscription (no account access, outside auto-watch scope, or current-branch
- * fallback) render as just `#N`.
+ * A single active watch displays `<icon> #N · <state>` when a compact PR state
+ * badge is known (`draft`, `reviewing`, `2 comments`, `ci ✗`, `conflict`,
+ * `ci …`, `ready`), or `<icon> watching #N` otherwise. Link-only PRs fall back
+ * to just `#N`.
  */
 export function prWatchStatusText(
 	watches: readonly WatchedPrInfo[],
@@ -79,7 +85,9 @@ export function prWatchStatusText(
 
 	if (watches.length === 1) {
 		const glyph = icon(...ICON_WATCH);
-		parts.push(formatPrLink(watches[0].pr, `${glyph} watching #${watches[0].pr.number}`));
+		const badge = formatPrStateBadge(watches[0].snapshot);
+		const label = badge ? `${glyph} #${watches[0].pr.number} · ${badge}` : `${glyph} watching #${watches[0].pr.number}`;
+		parts.push(formatPrLink(watches[0].pr, label));
 	} else if (watches.length > 1) {
 		const glyph = icon(...ICON_WATCH);
 		const shown = watches.length <= 3 ? watches : watches.slice(0, 2);
@@ -109,7 +117,10 @@ export function renderPrEventCard(
 		invalidate() {},
 		render(width: number): string[] {
 			if (width < MIN_BOX_WIDTH) {
-				const compact = `${icon(...ICON_WATCH)} #${details.pr.number}: ${details.events.map(describeEvent).join(", ")}`;
+				const summary = details.cleanReview
+					? "review passed"
+					: details.events.map(describeEvent).join(", ");
+				const compact = `${icon(...ICON_WATCH)} #${details.pr.number}: ${summary}`;
 				return [truncateToWidth(theme.fg("accent", compact), Math.max(1, width), "…")];
 			}
 
@@ -133,11 +144,58 @@ export function renderPrEventCard(
 			];
 
 			let hasExpandableMeta = false;
+			if (details.cleanReview) {
+				rows.push(
+					fill(
+						railRow({
+							line: `${theme.fg("success", "✓")} ${theme.fg("text", "automated review completed with no findings")}`,
+							paint: paintBorder,
+							padX: PAD_X,
+							padTo,
+						}),
+					),
+				);
+			}
+
 			for (const event of details.events) {
 				const bullet = `${theme.fg("accent", "•")} ${theme.fg("text", describeEvent(event))}`;
 				rows.push(fill(railRow({ line: bullet, paint: paintBorder, padX: PAD_X, padTo })));
-				if (event.apiUrl || event.time) hasExpandableMeta = true;
+				if (event.detail || event.apiUrl || event.time) hasExpandableMeta = true;
 				if (expanded) {
+					if (event.detail?.kind === "comment") {
+						const firstLines = event.detail.body.split(/\r?\n/).filter((l) => l.trim()).slice(0, 4);
+						for (const line of firstLines) {
+							rows.push(fill(railRow({ line: `  ${theme.fg("muted", line.trim())}`, paint: paintBorder, padX: PAD_X, padTo })));
+						}
+					} else if (event.detail?.kind === "review") {
+						for (const comment of event.detail.comments.slice(0, 5)) {
+							const loc = comment.path ? (comment.line ? `${comment.path}:${comment.line}` : comment.path) : "PR";
+							const preview = comment.body.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+							rows.push(
+								fill(
+									railRow({
+										line: `  ${theme.fg("muted", `${loc}: ${preview}`)}`,
+										paint: paintBorder,
+										padX: PAD_X,
+										padTo,
+									}),
+								),
+							);
+						}
+					} else if (event.detail?.kind === "check_suite") {
+						for (const run of event.detail.failedRuns.slice(0, 5)) {
+							rows.push(
+								fill(
+									railRow({
+										line: `  ${theme.fg("warning", `${run.name}: ${run.conclusion ?? "failed"}`)}`,
+										paint: paintBorder,
+										padX: PAD_X,
+										padTo,
+									}),
+								),
+							);
+						}
+					}
 					if (event.apiUrl) {
 						rows.push(
 							fill(
@@ -486,8 +544,30 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 						notify(`${pr.short}: ${meta.stoppedReason}`, "info");
 					}
 				},
-				onQuietEvent(pr, event) {
-					notify(`${pr.short}: ${describeEvent(event)}`, "info");
+				onReviewCompletedClean(pr, snapshot) {
+					const content = formatCleanReviewMessage(pr, snapshot);
+					const details: PrEventMessageDetails = {
+						pr,
+						events: [],
+						prState: snapshot,
+						cleanReview: true,
+					};
+					notify(`${pr.short}: automated review completed with no findings.`, "info");
+					pi.sendMessage(
+						{
+							customType: CUSTOM_MESSAGE_TYPE,
+							content,
+							display: true,
+							details,
+						},
+						{
+							triggerTurn: true,
+							deliverAs: "followUp",
+						},
+					);
+				},
+				onQuietEvent(pr, event, note) {
+					notify(`${pr.short}: ${note ?? describeEvent(event)}`, "info");
 				},
 				onTimeout(pr, timeout) {
 					autoSubscribed.delete(pr.url.toLowerCase());
@@ -574,6 +654,11 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				refreshBranchPr(ctx);
 			}
 
+			const actionKind = detectPrActionCommand(command);
+			if (actionKind) {
+				manager.recordAgentAction(actionKind, extractActionPrNumber(command));
+			}
+
 			const kind = detectPrCommand(command);
 			if (!kind) return undefined;
 
@@ -625,7 +710,11 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 					const parts: string[] = [];
 					if (active.length > 0) {
 						const summary = active
-							.map((entry) => `${entry.pr.short} (${entry.attached ? "listening" : "connecting"})`)
+							.map((entry) => {
+								const badge = formatPrStateBadge(entry.snapshot);
+								const state = badge ? badge : entry.attached ? "listening" : "connecting";
+								return `${entry.pr.short} (${state})`;
+							})
 							.join(", ");
 						parts.push(`Watching: ${summary}`);
 					}
