@@ -375,6 +375,20 @@ test("CloudEvent parsing and check-suite wake filtering work as documented", () 
 	assert.match(truncatedMsg, /Inline comments \(showing 1 of 25\):/);
 	assert.match(truncatedMsg, /24 more inline comment\(s\) omitted \(api_url: .*\/reviews\/1\/comments\)/);
 	assert.match(truncatedMsg, /Some event payloads were not pre-fetched/);
+
+	const clippedBodyReview = {
+		...review,
+		detail: {
+			kind: "review",
+			author: "chatgpt-codex-connector[bot]",
+			state: "COMMENTED",
+			comments: [{ path: "a.ts", line: 1, body: "Long body…" }],
+			bodyTruncated: true,
+		},
+	};
+	const clippedMsg = formatEventBatchMessage(makePullRequestRef("alice", "demo", 42), [clippedBodyReview]);
+	assert.match(clippedMsg, /One or more review\/comment bodies were truncated \(api_url: .*\/reviews\/1, comments: .*\/reviews\/1\/comments\)/);
+	assert.match(clippedMsg, /Some event payloads were not pre-fetched/);
 });
 
 test("bot review state, GraphQL snapshot parsing, and compact footer badges cover every PR state", () => {
@@ -384,6 +398,7 @@ test("bot review state, GraphQL snapshot parsing, and compact footer badges cove
 		'<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"abc1234","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"}} -->';
 
 	assert.equal(isReviewRunningPlaceholder({ kind: "comment", author: "chatgpt-codex-connector[bot]", body: runningBody }), true);
+	assert.equal(isReviewRunningPlaceholder({ kind: "comment", author: "alice", body: runningBody }), false);
 	assert.equal(isReviewRunningPlaceholder({ kind: "comment", author: "chatgpt-codex-connector[bot]", body: cleanBody }), false);
 	assert.deepEqual(parseBotReviewState([{ body: runningBody }], "abc1234567"), {
 		running: true,
@@ -408,7 +423,7 @@ test("bot review state, GraphQL snapshot parsing, and compact footer badges cove
 		reviewThreads: { nodes: [] },
 		commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
 		reactions: { nodes: [{ content: "THUMBS_UP", user: { login: "chatgpt-codex-connector[bot]" } }] },
-		comments: { nodes: [{ body: cleanBody }] },
+		comments: { nodes: [{ body: cleanBody, author: { __typename: "Bot", login: "chatgpt-codex-connector" } }] },
 	};
 
 	const readySnap = buildPrSnapshot(baseNode);
@@ -416,7 +431,7 @@ test("bot review state, GraphQL snapshot parsing, and compact footer badges cove
 	assert.equal(readySnap?.botCommentApprovedClean, true);
 	assert.equal(formatPrStateBadge(readySnap), "ready");
 
-	// Human THUMBS_UP and EYES reactions do not count as automated bot review state.
+	// Human THUMBS_UP, EYES reactions, and human-quoted Codex markers do not count as bot review state.
 	const humanReactionSnap = buildPrSnapshot({
 		...baseNode,
 		mergeStateStatus: "BLOCKED",
@@ -426,10 +441,11 @@ test("bot review state, GraphQL snapshot parsing, and compact footer badges cove
 				{ content: "EYES", user: { login: "bob" } },
 			],
 		},
-		comments: { nodes: [] },
+		comments: { nodes: [{ body: cleanBody, author: { __typename: "User", login: "alice" } }] },
 	});
 	assert.equal(humanReactionSnap?.reviewInProgress, false);
 	assert.equal(humanReactionSnap?.botApprovedClean, false);
+	assert.equal(humanReactionSnap?.botCommentApprovedClean, false);
 	assert.equal(formatPrStateBadge(humanReactionSnap), undefined);
 
 	assert.equal(formatPrStateBadge(buildPrSnapshot({ ...baseNode, isDraft: true })), "draft");
@@ -458,7 +474,7 @@ test("bot review state, GraphQL snapshot parsing, and compact footer badges cove
 			buildPrSnapshot({
 				...baseNode,
 				reactions: { nodes: [{ content: "EYES", user: { login: "chatgpt-codex-connector[bot]" } }] },
-				comments: { nodes: [{ body: runningBody }] },
+				comments: { nodes: [{ body: runningBody, author: { __typename: "Bot", login: "chatgpt-codex-connector" } }] },
 			}),
 		),
 		"reviewing",

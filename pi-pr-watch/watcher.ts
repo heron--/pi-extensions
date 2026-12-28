@@ -62,7 +62,7 @@ const PR_SNAPSHOT_QUERY = `query($owner: String!, $repo: String!, $number: Int!)
       reviewThreads(first: 50) { nodes { isResolved isOutdated } }
       commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
       reactions(first: 20) { nodes { content user { login } } }
-      comments(last: 10) { nodes { body author { login } } }
+      comments(last: 10) { nodes { body author { __typename login } } }
     }
   }
 }`;
@@ -162,10 +162,10 @@ interface ActiveWatch {
 	cleanReviewAnnouncedHeads: Set<string>;
 }
 
-function truncateText(text: string, limit: number): string {
+function truncateText(text: string, limit: number): { text: string; truncated: boolean } {
 	const trimmed = text.trim();
-	if (trimmed.length <= limit) return trimmed;
-	return `${trimmed.slice(0, limit - 1)}…`;
+	if (trimmed.length <= limit) return { text: trimmed, truncated: false };
+	return { text: `${trimmed.slice(0, limit - 1)}…`, truncated: true };
 }
 
 function ghApiJson(args: string[], env: NodeJS.ProcessEnv): Promise<unknown> {
@@ -251,11 +251,13 @@ async function defaultFetchEventDetail(event: PullRequestEvent, env: NodeJS.Proc
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 		const obj = raw as { user?: { login?: unknown }; body?: unknown; html_url?: unknown };
 		if (typeof obj.body !== "string") return undefined;
+		const body = truncateText(obj.body, MAX_COMMENT_BODY_CHARS);
 		return {
 			kind: "comment",
 			author: typeof obj.user?.login === "string" ? obj.user.login : undefined,
-			body: truncateText(obj.body, MAX_COMMENT_BODY_CHARS),
+			body: body.text,
 			htmlUrl: typeof obj.html_url === "string" ? obj.html_url : undefined,
+			bodyTruncated: body.truncated || undefined,
 		};
 	}
 
@@ -272,6 +274,11 @@ async function defaultFetchEventDetail(event: PullRequestEvent, env: NodeJS.Proc
 			body?: unknown;
 			html_url?: unknown;
 		};
+		const reviewBody =
+			typeof review.body === "string" && review.body.trim()
+				? truncateText(review.body, MAX_COMMENT_BODY_CHARS)
+				: undefined;
+		let bodyTruncated = reviewBody?.truncated ?? false;
 		const commentsLoaded = Array.isArray(commentsRaw);
 		const comments: ReviewInlineComment[] = [];
 		let totalComments = 0;
@@ -283,11 +290,13 @@ async function defaultFetchEventDetail(event: PullRequestEvent, env: NodeJS.Proc
 				totalComments++;
 				if (comments.length >= MAX_INLINE_COMMENTS) continue;
 				const line = typeof c.line === "number" ? c.line : typeof c.original_line === "number" ? c.original_line : undefined;
+				const clipped = truncateText(c.body, MAX_INLINE_COMMENT_CHARS);
+				if (clipped.truncated) bodyTruncated = true;
 				comments.push({
 					path: typeof c.path === "string" ? c.path : undefined,
 					line,
 					author: typeof c.user?.login === "string" ? c.user.login : undefined,
-					body: truncateText(c.body, MAX_INLINE_COMMENT_CHARS),
+					body: clipped.text,
 				});
 			}
 		}
@@ -296,10 +305,11 @@ async function defaultFetchEventDetail(event: PullRequestEvent, env: NodeJS.Proc
 			author: typeof review.user?.login === "string" ? review.user.login : undefined,
 			state: typeof review.state === "string" ? review.state : undefined,
 			commitId: typeof review.commit_id === "string" && review.commit_id ? review.commit_id : undefined,
-			body: typeof review.body === "string" && review.body.trim() ? truncateText(review.body, MAX_COMMENT_BODY_CHARS) : undefined,
+			body: reviewBody?.text,
 			htmlUrl: typeof review.html_url === "string" ? review.html_url : undefined,
 			comments,
 			totalComments: totalComments > comments.length ? totalComments : undefined,
+			bodyTruncated: bodyTruncated || undefined,
 			commentsUnavailable: !commentsLoaded,
 		};
 	}

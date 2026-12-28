@@ -43,6 +43,7 @@ export type EventDetail =
 			author?: string;
 			body: string;
 			htmlUrl?: string;
+			bodyTruncated?: boolean;
 	  }
 	| {
 			kind: "review";
@@ -54,6 +55,8 @@ export type EventDetail =
 			comments: ReviewInlineComment[];
 			/** Total inline comments on the review when truncated by MAX_INLINE_COMMENTS. */
 			totalComments?: number;
+			/** True when the review body or any inline comment body was truncated. */
+			bodyTruncated?: boolean;
 			/** True when fetching `${api_url}/comments` failed or timed out. */
 			commentsUnavailable?: boolean;
 	  }
@@ -477,6 +480,7 @@ export function parseBotReviewState(
 /** Whether a pre-fetched comment is purely a bot "review running" placeholder. */
 export function isReviewRunningPlaceholder(detail: EventDetail | undefined): boolean {
 	if (!detail || detail.kind !== "comment") return false;
+	if (!isBotAuthor(detail.author)) return false;
 	const state = parseBotReviewState([{ body: detail.body }]);
 	if (state.running && !state.hasUnresolvedFindings && !state.completedClean) return true;
 	if (
@@ -538,7 +542,12 @@ export function buildPrSnapshot(raw: unknown): PullRequestSnapshot | undefined {
 
 	const commentNodes = (pr.comments as { nodes?: unknown } | undefined)?.nodes;
 	const commentList = Array.isArray(commentNodes)
-		? commentNodes.filter((n): n is { body?: string } => typeof n === "object" && n !== null)
+		? commentNodes.filter((node): node is { body?: string; author?: { __typename?: unknown; login?: unknown } | null } => {
+				if (typeof node !== "object" || node === null) return false;
+				const author = (node as { author?: { __typename?: unknown; login?: unknown } | null }).author;
+				const login = typeof author?.login === "string" ? author.login : undefined;
+				return author?.__typename === "Bot" || isBotAuthor(login);
+			})
 		: [];
 	const botState = parseBotReviewState(commentList, headRefOid);
 
@@ -740,6 +749,14 @@ export function formatEventBatchMessage(
 			for (const bodyLine of event.detail.body.trim().split(/\r?\n/)) {
 				lines.push(`    ${bodyLine}`);
 			}
+			if (event.detail.bodyTruncated) {
+				missingDetails = true;
+				lines.push(
+					event.apiUrl
+						? `  Comment body was truncated (full payload api_url: ${event.apiUrl}).`
+						: "  Comment body was truncated.",
+				);
+			}
 		} else if (event.detail?.kind === "review") {
 			lines.push(`  Reviewer: ${event.detail.author ?? "unknown"} | State: ${event.detail.state ?? "unknown"}`);
 			if (event.detail.htmlUrl) lines.push(`  URL: ${event.detail.htmlUrl}`);
@@ -781,6 +798,15 @@ export function formatEventBatchMessage(
 							: `  ${total - event.detail.comments.length} more inline comment(s) omitted.`,
 					);
 				}
+			}
+			if (event.detail.bodyTruncated) {
+				missingDetails = true;
+				const commentsUrl = event.apiUrl ? `${event.apiUrl.replace(/\/+$/, "")}/comments` : undefined;
+				lines.push(
+					commentsUrl
+						? `  One or more review/comment bodies were truncated (api_url: ${event.apiUrl}, comments: ${commentsUrl}).`
+						: "  One or more review/comment bodies were truncated.",
+				);
 			}
 		} else if (event.detail?.kind === "check_suite") {
 			if (event.detail.failedRuns.length > 0) {
