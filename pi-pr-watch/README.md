@@ -9,7 +9,8 @@ Requires GitHub CLI **2.105.0** or later (`gh event listen`) and an account with
 1. When a `bash` tool call runs `gh pr create` (or `gh pr ready`) and succeeds, the extension extracts the pull request URL, checks it against your configured scope, and spawns `gh event listen --resource <url> --follow` in the background.
 2. It appends a short note to the `gh pr create` tool result so the agent knows the stream is active and does not fall back to manual `sleep` polling.
 3. Incoming CloudEvents are deduplicated by event ID, coalesced across short bursts, and delivered as a custom message (`triggerTurn: true`, `deliverAs: "followUp"`) so the agent wakes when idle or after finishing its current turn.
-4. On `state.changed`, the extension checks the pull request's current state via `gh api` and stops watching automatically once the pull request is merged or closed. All listeners are also terminated on session switch or shutdown.
+4. On `state.changed`, the extension checks the pull request's current state via `gh api` and stops watching automatically once the pull request is merged or closed.
+5. Active watches are persisted as `pr-watch-state` session entries and automatically restored across `/reload`, session restarts/resumes, and `/tree` navigation (checking each pull request is still open before re-subscribing). If an active subscription fails unexpectedly, the error is reported to the session so the agent knows it is no longer subscribed. All listeners are terminated cleanly on shutdown.
 
 ## Commands
 

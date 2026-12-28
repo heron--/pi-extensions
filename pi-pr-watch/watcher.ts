@@ -200,6 +200,8 @@ export class PrWatchManager {
 	private readonly fetchPrState: FetchPrState;
 	private readonly lookupPrUrl: LookupPrUrl;
 	private readonly now: () => number;
+	/** Incremented on stopAll() so in-flight async flushes cannot deliver after cleanup. */
+	private generation = 0;
 
 	constructor(callbacks: WatcherCallbacks, deps: WatcherDeps = {}) {
 		this.callbacks = callbacks;
@@ -247,6 +249,28 @@ export class PrWatchManager {
 		if (resolved || !ghUser) return resolved;
 		// Retry with default gh auth if the configured ghUser didn't own this repo.
 		return this.lookupPrUrl(cwd, cleanedSelector || undefined, { ...process.env });
+	}
+
+	/**
+	 * Check whether `pr` is still open before restoring a watch across reload/resume.
+	 * Returns false only when GitHub explicitly reports it merged or closed.
+	 */
+	async checkPrOpen(pr: PullRequestRef, config: PrWatchConfig): Promise<boolean> {
+		const ghUser = resolveGhUser(config, pr.owner);
+		let env: NodeJS.ProcessEnv = { ...process.env };
+		if (ghUser) {
+			try {
+				const token = await this.resolveToken(ghUser);
+				env = { ...process.env, GH_TOKEN: token };
+			} catch {
+				// Fall back to default gh auth for the state check.
+			}
+		}
+		const apiUrl = `https://api.github.com/repos/${pr.owner}/${pr.repo}/pulls/${pr.number}`;
+		const state = await this.fetchPrState(apiUrl, env);
+		if (!state) return true;
+		if (state.merged || state.state?.toLowerCase() === "closed") return false;
+		return true;
 	}
 
 	/**
@@ -314,6 +338,7 @@ export class PrWatchManager {
 
 	/** Stop every active subscription and clear timers. Returns stopped PRs. */
 	stopAll(): PullRequestRef[] {
+		this.generation++;
 		const stopped: PullRequestRef[] = [];
 		for (const key of [...this.active.keys()]) {
 			const pr = this.cancelWatch(key, false);
@@ -488,6 +513,7 @@ export class PrWatchManager {
 			clearTimeout(watch.flushTimer);
 			watch.flushTimer = null;
 		}
+		const gen = this.generation;
 		if (watch.cancelled || watch.pendingEvents.length === 0) return;
 
 		const batch = watch.pendingEvents.splice(0, watch.pendingEvents.length);
@@ -497,7 +523,7 @@ export class PrWatchManager {
 
 		if (stateEvent?.apiUrl) {
 			prState = await this.fetchPrState(stateEvent.apiUrl, watch.env);
-			if (watch.cancelled) return;
+			if (watch.cancelled || this.generation !== gen) return;
 			if (prState && (prState.merged || prState.state?.toLowerCase() === "closed")) {
 				watch.terminal = true;
 				if (this.active.get(watch.key) === watch) {
@@ -511,7 +537,7 @@ export class PrWatchManager {
 			}
 		}
 
-		if (watch.cancelled) return;
+		if (watch.cancelled || this.generation !== gen) return;
 		this.callbacks.onEventBatch(watch.pr, batch, { prState, stoppedReason });
 	}
 }

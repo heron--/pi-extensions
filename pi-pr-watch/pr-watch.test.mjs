@@ -35,8 +35,10 @@ import {
 } from "./events.ts";
 import {
 	CUSTOM_MESSAGE_TYPE,
+	STATE_ENTRY_TYPE,
 	STATUS_ID,
 	createPrWatchExtension,
+	extractWatchesFromBranch,
 	prWatchStatusText,
 	renderPrEventCard,
 } from "./index.ts";
@@ -69,7 +71,7 @@ function flushMicrotasks() {
 	return new Promise((resolve) => setTimeout(resolve, 15));
 }
 
-function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {} } = {}) {
+function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, branch = [] } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-pr-watch-test-"));
 	const cfgPath = join(dir, "config.json");
 	writeFileSync(cfgPath, JSON.stringify({ debounceMs: 0, ...config }));
@@ -104,12 +106,14 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {} } =
 	const sentMessages = [];
 	const statuses = new Map();
 	const notifications = [];
+	const branchEntries = [...branch];
 
 	const pi = {
 		on: (event, handler) => handlers.set(event, handler),
 		registerCommand: (name, command) => commands.set(name, command),
 		registerMessageRenderer: (customType, renderer) => renderers.set(customType, renderer),
 		sendMessage: (message, options) => sentMessages.push({ message, options }),
+		appendEntry: (customType, data) => branchEntries.push({ type: "custom", customType, data }),
 	};
 
 	const ctx = {
@@ -119,6 +123,9 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {} } =
 			theme: { fg: (color, text) => `<${color}>${text}` },
 			setStatus: (key, text) => statuses.set(key, text),
 			notify: (message, type) => notifications.push({ message, type }),
+		},
+		sessionManager: {
+			getBranch: () => branchEntries,
 		},
 	};
 
@@ -135,6 +142,7 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {} } =
 		sentMessages,
 		statuses,
 		notifications,
+		branchEntries,
 		commands,
 		renderers,
 		emit: (event, payload = {}) => handlers.get(event)?.(payload, ctx),
@@ -469,9 +477,154 @@ test("manual commands, completions, status count, and session replacement cleanu
 	await h.command("unwatch-pr", "alice/demo#21");
 	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching #22`);
 
+	// Switching to a fresh session branch clears the previous session's watches.
+	h.branchEntries.length = 0;
 	await h.emit("session_start", { reason: "new" });
 	assert.equal(h.statuses.get(STATUS_ID), undefined);
 	assert.deepEqual(h.spawned[1].child.killed, ["SIGTERM"]);
+});
+
+test("watches persist across reload/resume and prune already-closed PRs", async (t) => {
+	const statesByUrl = new Map([
+		["https://api.github.com/repos/alice/demo/pulls/10", { state: "open", merged: false, draft: false }],
+		["https://api.github.com/repos/alice/demo/pulls/11", { state: "closed", merged: true, draft: false }],
+	]);
+	const h = createHarness({
+		config: { owners: ["alice"] },
+		deps: {
+			fetchPrState: async (apiUrl) => statesByUrl.get(apiUrl),
+		},
+	});
+	t.after(h.cleanup);
+
+	await h.emit("session_start", { reason: "startup" });
+	await h.command("watch-pr", "https://github.com/alice/demo/pull/10");
+	await h.command("watch-pr", "https://github.com/alice/demo/pull/11");
+	await flushMicrotasks();
+	assert.equal(h.spawned.length, 2);
+
+	// Reload tears down running listeners without wiping persisted state, then restores only open PRs.
+	await h.emit("session_shutdown", { reason: "reload" });
+	assert.deepEqual(h.spawned[0].child.killed, ["SIGTERM"]);
+	assert.deepEqual(h.spawned[1].child.killed, ["SIGTERM"]);
+
+	await h.emit("session_start", { reason: "reload" });
+	await flushMicrotasks();
+	assert.equal(h.spawned.length, 3);
+	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching #10`);
+
+	// Explicit /unwatch-pr persists an empty list so a subsequent reload stays unwatched.
+	await h.command("unwatch-pr", "all");
+	await h.emit("session_shutdown", { reason: "reload" });
+	await h.emit("session_start", { reason: "reload" });
+	await flushMicrotasks();
+	assert.equal(h.spawned.length, 3);
+	assert.equal(h.statuses.get(STATUS_ID), undefined);
+});
+
+test("session_start recovers open in-scope PRs from prior branch bash history when no state entry exists", async (t) => {
+	const history = [
+		{
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "gh pr create --fill" } }],
+			},
+		},
+		{
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "bash",
+				isError: false,
+				content: [{ type: "text", text: "https://github.com/alice/demo/pull/76\n" }],
+			},
+		},
+		{
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "toolCall", id: "call-2", name: "bash", arguments: { command: "gh pr create --fill" } }],
+			},
+		},
+		{
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolCallId: "call-2",
+				toolName: "bash",
+				isError: false,
+				content: [{ type: "text", text: "https://github.com/other-org/app/pull/99\n" }],
+			},
+		},
+	];
+
+	const extracted = extractWatchesFromBranch(history, "/elsewhere", { autoWatch: true, owners: ["alice"], paths: [] });
+	assert.equal(extracted.source, "history");
+	assert.deepEqual(extracted.prs, [makePullRequestRef("alice", "demo", 76)]);
+
+	const h = createHarness({ config: { owners: ["alice"] }, cwd: "/elsewhere", branch: history });
+	t.after(h.cleanup);
+
+	await h.emit("session_start", { reason: "reload" });
+	await flushMicrotasks();
+	assert.equal(h.spawned.length, 1);
+	assert.equal(h.statuses.get(STATUS_ID), `<accent>${PR_ICON} watching #76`);
+	const stateEntries = h.branchEntries.filter((e) => e.type === "custom" && e.customType === STATE_ENTRY_TYPE);
+	assert.deepEqual(stateEntries.at(-1).data.urls, ["https://github.com/alice/demo/pull/76"]);
+});
+
+test("auto-subscribed startup failures wake the agent and in-flight flushes after stopAll are dropped", async (t) => {
+	// 1) Auto-subscribed failure wakes the model so it knows not to wait blindly.
+	const hErr = createHarness({
+		config: { owners: ["alice"], ghUser: "alice" },
+		deps: {
+			resolveToken: async () => {
+				throw new Error("not logged in");
+			},
+		},
+	});
+	t.after(hErr.cleanup);
+
+	await hErr.emit("session_start", { reason: "startup" });
+	await hErr.emit("tool_result", {
+		toolName: "bash",
+		isError: false,
+		input: { command: "gh pr create --fill" },
+		content: [{ type: "text", text: "https://github.com/alice/demo/pull/55\n" }],
+	});
+	await flushMicrotasks();
+	assert.equal(hErr.sentMessages.length, 1);
+	assert.equal(hErr.sentMessages[0].message.display, false);
+	assert.deepEqual(hErr.sentMessages[0].options, { triggerTurn: true, deliverAs: "followUp" });
+	assert.match(hErr.sentMessages[0].message.content, /stopped with an error: .*not logged in/);
+
+	// 2) Listener closing while fetchPrState is pending followed by session_shutdown drops the stale batch.
+	let resolveState;
+	const hRace = createHarness({
+		config: { owners: ["alice"] },
+		deps: {
+			fetchPrState: () => new Promise((resolve) => {
+				resolveState = resolve;
+			}),
+		},
+	});
+	t.after(hRace.cleanup);
+
+	await hRace.emit("session_start", { reason: "startup" });
+	await hRace.command("watch-pr", "https://github.com/alice/demo/pull/56");
+	await flushMicrotasks();
+	hRace.spawned[0].child.emitEvent({
+		id: "race-1",
+		type: EVENT_STATE_CHANGED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/56" },
+	});
+	hRace.spawned[0].child.close(0);
+	await hRace.emit("session_shutdown", { reason: "quit" });
+	resolveState({ state: "open", merged: false, draft: false });
+	await flushMicrotasks();
+	assert.equal(hRace.sentMessages.length, 0);
 });
 
 test("plain icon mode keeps Nerd Font glyphs out of status text", (t) => {

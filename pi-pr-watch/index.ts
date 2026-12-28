@@ -17,6 +17,8 @@ import {
 	extractPrFromCommandResult,
 	formatAutoSubscribeNote,
 	formatEventBatchMessage,
+	formatWatchErrorMessage,
+	parsePullRequestUrl,
 	type PullRequestEvent,
 	type PullRequestRef,
 	type PullRequestStateSummary,
@@ -25,6 +27,11 @@ import { PrWatchManager, type WatchedPrInfo, type WatcherDeps } from "./watcher.
 
 export const STATUS_ID = "pr-watch";
 export const CUSTOM_MESSAGE_TYPE = "pr-watch-event";
+export const STATE_ENTRY_TYPE = "pr-watch-state";
+
+interface PrWatchSessionState {
+	urls: string[];
+}
 
 const ICON_WATCH = ["\u{f407}", "●"] as const; // nf-oct-git_pull_request
 const MIN_BOX_WIDTH = 20;
@@ -187,6 +194,87 @@ function extractTextContent(content: unknown): string {
 	return parts.join("\n");
 }
 
+/**
+ * Extract the pull requests that should be watched when starting, reloading,
+ * or navigating to a session branch.
+ *
+ * Uses the latest persisted `pr-watch-state` entry when present (so explicit
+ * `/unwatch-pr` choices survive reload). If no state entry exists yet on the
+ * branch and `autoWatch` is enabled, recovers in-scope PRs created earlier in
+ * the branch's bash tool history.
+ */
+export function extractWatchesFromBranch(
+	entries: readonly unknown[],
+	cwd: string,
+	config: Pick<PrWatchConfig, "autoWatch" | "owners" | "paths">,
+): { source: "state" | "history" | "none"; prs: PullRequestRef[] } {
+	let hasExplicitState = false;
+	let savedUrls: string[] = [];
+	const bashCommands = new Map<string, string>();
+	const discovered = new Map<string, PullRequestRef>();
+
+	for (const rawEntry of entries) {
+		if (!rawEntry || typeof rawEntry !== "object") continue;
+		const entry = rawEntry as Record<string, unknown>;
+
+		if (entry.type === "custom" && entry.customType === STATE_ENTRY_TYPE) {
+			const data = entry.data as { urls?: unknown } | undefined;
+			if (data && Array.isArray(data.urls)) {
+				hasExplicitState = true;
+				savedUrls = data.urls.filter((item): item is string => typeof item === "string");
+			}
+			continue;
+		}
+
+		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
+		const message = entry.message as Record<string, unknown>;
+
+		if (message.role === "assistant" && Array.isArray(message.content)) {
+			for (const block of message.content) {
+				if (!block || typeof block !== "object") continue;
+				const call = block as { type?: unknown; id?: unknown; name?: unknown; arguments?: unknown };
+				if (call.type !== "toolCall" || typeof call.id !== "string" || typeof call.name !== "string") continue;
+				if (baseToolName(call.name) !== "bash") continue;
+				const cmd = extractBashCommand(call.arguments);
+				if (cmd) bashCommands.set(call.id, cmd);
+			}
+		} else if (message.role === "toolResult") {
+			if (message.isError || typeof message.toolName !== "string" || baseToolName(message.toolName) !== "bash") {
+				continue;
+			}
+			if (typeof message.toolCallId !== "string") continue;
+			const command = bashCommands.get(message.toolCallId);
+			if (!command) continue;
+			const kind = detectPrCommand(command);
+			if (!kind) continue;
+			const pr = extractPrFromCommandResult(kind, extractTextContent(message.content), command);
+			if (pr && matchesAutoWatchScope(pr, cwd, config)) {
+				discovered.set(pr.url.toLowerCase(), pr);
+			}
+		}
+	}
+
+	if (hasExplicitState) {
+		const prs: PullRequestRef[] = [];
+		const seen = new Set<string>();
+		for (const url of savedUrls) {
+			const parsed = parsePullRequestUrl(url);
+			if (!parsed) continue;
+			const key = parsed.url.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			prs.push(parsed);
+		}
+		return { source: "state", prs };
+	}
+
+	if (config.autoWatch && discovered.size > 0) {
+		return { source: "history", prs: [...discovered.values()] };
+	}
+
+	return { source: "none", prs: [] };
+}
+
 export interface CreatePrWatchOptions {
 	configPath?: string;
 	deps?: WatcherDeps;
@@ -197,11 +285,20 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 		let config: PrWatchConfig = defaultConfig();
 		let latestCtx: ExtensionContext | null = null;
 		let lastConfigProblem: string | null = null;
+		let restoreGeneration = 0;
+		/** URLs subscribed automatically from `gh pr create`/`ready` so startup errors wake the model. */
+		const autoSubscribed = new Set<string>();
 
 		function updateStatus(ctx: ExtensionContext | null = latestCtx): void {
 			if (!ctx) return;
 			const text = prWatchStatusText(manager.list());
 			ctx.ui.setStatus(STATUS_ID, text ? ctx.ui.theme.fg("accent", text) : undefined);
+		}
+
+		function persistState(): void {
+			pi.appendEntry<PrWatchSessionState>(STATE_ENTRY_TYPE, {
+				urls: manager.list().map((entry) => entry.pr.url),
+			});
 		}
 
 		function notify(message: string, type: "info" | "warning" | "error" = "info", ctx: ExtensionContext | null = latestCtx): void {
@@ -217,12 +314,48 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			lastConfigProblem = loaded.problem;
 		}
 
+		async function restoreFromBranch(ctx: ExtensionContext): Promise<void> {
+			const myGen = ++restoreGeneration;
+			autoSubscribed.clear();
+			manager.stopAll();
+			updateStatus(ctx);
+
+			const entries = ctx.sessionManager?.getBranch?.() ?? [];
+			const { source, prs } = extractWatchesFromBranch(entries, ctx.cwd, config);
+			if (prs.length === 0) return;
+
+			const checks = await Promise.all(
+				prs.map(async (pr) => ({ pr, open: await manager.checkPrOpen(pr, config) })),
+			);
+			if (myGen !== restoreGeneration) return;
+
+			let pruned = false;
+			let startedAny = false;
+			for (const { pr, open } of checks) {
+				if (!open) {
+					pruned = true;
+					continue;
+				}
+				if (manager.watch(pr, config) === "started") {
+					startedAny = true;
+				}
+			}
+
+			if ((source === "history" && startedAny) || (source === "state" && pruned)) {
+				persistState();
+			}
+		}
+
 		const manager = new PrWatchManager(
 			{
 				onChange() {
 					updateStatus();
 				},
 				onEventBatch(pr, events, meta) {
+					if (meta.stoppedReason) {
+						autoSubscribed.delete(pr.url.toLowerCase());
+						persistState();
+					}
 					const content = formatEventBatchMessage(pr, events, meta);
 					const details: PrEventMessageDetails = {
 						pr,
@@ -250,12 +383,29 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 					notify(`${pr.short}: ${describeEvent(event)}`, "info");
 				},
 				onTimeout(pr, timeout) {
+					autoSubscribed.delete(pr.url.toLowerCase());
+					persistState();
 					notify(`Stopped watching ${pr.short} after timeout (${timeout}). Use /watch-pr to resume.`, "info");
 				},
 				onError(pr, message) {
+					const wasAuto = autoSubscribed.delete(pr.url.toLowerCase());
+					persistState();
 					notify(`PR watch stopped for ${pr.short}: ${message}`, "warning");
+					pi.sendMessage(
+						{
+							customType: CUSTOM_MESSAGE_TYPE,
+							content: formatWatchErrorMessage(pr, message),
+							display: false,
+						},
+						{
+							triggerTurn: wasAuto,
+							deliverAs: "followUp",
+						},
+					);
 				},
 				onEnded(pr) {
+					autoSubscribed.delete(pr.url.toLowerCase());
+					persistState();
 					notify(`PR event stream ended for ${pr.short}.`, "info");
 				},
 			},
@@ -272,15 +422,22 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			return renderPrEventCard(details, renderOptions.expanded, theme, hint);
 		});
 
-		pi.on("session_start", async (event, ctx) => {
-			if (event.reason && event.reason !== "startup") manager.stopAll();
+		pi.on("session_start", async (_event, ctx) => {
 			latestCtx = ctx;
 			refreshIconsForSession(ctx);
 			reloadConfig(ctx);
-			updateStatus(ctx);
+			await restoreFromBranch(ctx);
+		});
+
+		pi.on("session_tree", async (_event, ctx) => {
+			latestCtx = ctx;
+			reloadConfig(ctx);
+			await restoreFromBranch(ctx);
 		});
 
 		pi.on("session_shutdown", async () => {
+			restoreGeneration++;
+			autoSubscribed.clear();
 			manager.stopAll();
 			updateStatus();
 			latestCtx = null;
@@ -304,6 +461,8 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			const started = manager.watch(pr, config);
 			if (started !== "started") return undefined;
 
+			autoSubscribed.add(pr.url.toLowerCase());
+			persistState();
 			notify(`Watching ${pr.short} for GitHub PR events`, "info", ctx);
 			const note = formatAutoSubscribeNote(pr, config.events);
 			const nextContent = [
@@ -351,6 +510,7 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				if (result === "already-watching") {
 					notify(`Already watching ${pr.short}.`, "info", ctx);
 				} else {
+					persistState();
 					notify(`Watching ${pr.short} for GitHub PR events.`, "info", ctx);
 				}
 			},
@@ -387,6 +547,8 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 
 				if (trimmed.toLowerCase() === "all") {
 					const stopped = manager.stopAll();
+					autoSubscribed.clear();
+					persistState();
 					notify(`Stopped watching ${stopped.length} pull request${stopped.length === 1 ? "" : "s"}.`, "info", ctx);
 					return;
 				}
@@ -394,7 +556,11 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				if (!trimmed) {
 					if (active.length === 1) {
 						const stopped = manager.unwatch(active[0].pr.url);
-						if (stopped) notify(`Stopped watching ${stopped.short}.`, "info", ctx);
+						if (stopped) {
+							autoSubscribed.delete(stopped.url.toLowerCase());
+							persistState();
+							notify(`Stopped watching ${stopped.short}.`, "info", ctx);
+						}
 						return;
 					}
 					const names = active.map((entry) => entry.pr.short).join(", ");
@@ -404,6 +570,8 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 
 				const stopped = manager.unwatch(trimmed);
 				if (stopped) {
+					autoSubscribed.delete(stopped.url.toLowerCase());
+					persistState();
 					notify(`Stopped watching ${stopped.short}.`, "info", ctx);
 				} else {
 					const names = active.map((entry) => entry.pr.short).join(", ");

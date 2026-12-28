@@ -337,3 +337,8 @@ export function formatAutoSubscribeNote(pr: PullRequestRef, events: readonly str
 	const shortNames = events.map(shortEventType).join(", ");
 	return `[pi-pr-watch] Subscribed to GitHub Event Stream for ${pr.url} (${shortNames}). Do not poll or sleep waiting for PR updates — this extension will wake you automatically when events arrive.`;
 }
+
+/** Message sent to the agent if an active subscription fails unexpectedly. */
+export function formatWatchErrorMessage(pr: PullRequestRef, message: string): string {
+	return `[pi-pr-watch] Event stream subscription for ${pr.short} (${pr.url}) stopped with an error: ${message}. You are no longer subscribed to events for this pull request.`;
+}
