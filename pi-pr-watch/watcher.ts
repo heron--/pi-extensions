@@ -271,11 +271,14 @@ async function defaultFetchEventDetail(event: PullRequestEvent, env: NodeJS.Proc
 		};
 		const commentsLoaded = Array.isArray(commentsRaw);
 		const comments: ReviewInlineComment[] = [];
+		let totalComments = 0;
 		if (commentsLoaded) {
-			for (const item of commentsRaw.slice(0, MAX_INLINE_COMMENTS)) {
+			for (const item of commentsRaw) {
 				if (!item || typeof item !== "object") continue;
 				const c = item as { path?: unknown; line?: unknown; original_line?: unknown; user?: { login?: unknown }; body?: unknown };
 				if (typeof c.body !== "string" || !c.body.trim()) continue;
+				totalComments++;
+				if (comments.length >= MAX_INLINE_COMMENTS) continue;
 				const line = typeof c.line === "number" ? c.line : typeof c.original_line === "number" ? c.original_line : undefined;
 				comments.push({
 					path: typeof c.path === "string" ? c.path : undefined,
@@ -293,6 +296,7 @@ async function defaultFetchEventDetail(event: PullRequestEvent, env: NodeJS.Proc
 			body: typeof review.body === "string" && review.body.trim() ? truncateText(review.body, MAX_COMMENT_BODY_CHARS) : undefined,
 			htmlUrl: typeof review.html_url === "string" ? review.html_url : undefined,
 			comments,
+			totalComments: totalComments > comments.length ? totalComments : undefined,
 			commentsUnavailable: !commentsLoaded,
 		};
 	}
@@ -747,7 +751,7 @@ export class PrWatchManager {
 		}
 		if (snapshot.reviewInProgress) {
 			this.armReviewMonitor(watch, { sawRunning: true });
-		} else if (opts.expectReviewSoon && !snapshot.draft && !snapshot.botApprovedClean) {
+		} else if (opts.expectReviewSoon && !snapshot.draft && !snapshot.botCommentApprovedClean) {
 			this.armReviewMonitor(watch, { expectSoon: true });
 		}
 	}

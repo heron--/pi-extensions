@@ -52,6 +52,8 @@ export type EventDetail =
 			body?: string;
 			htmlUrl?: string;
 			comments: ReviewInlineComment[];
+			/** Total inline comments on the review when truncated by MAX_INLINE_COMMENTS. */
+			totalComments?: number;
 			/** True when fetching `${api_url}/comments` failed or timed out. */
 			commentsUnavailable?: boolean;
 	  }
@@ -756,13 +758,28 @@ export function formatEventBatchMessage(
 						: "  Inline comments could not be pre-fetched.",
 				);
 			} else if (event.detail.comments.length > 0) {
-				lines.push(`  Inline comments (${event.detail.comments.length}):`);
+				const total = event.detail.totalComments;
+				const truncated = typeof total === "number" && total > event.detail.comments.length;
+				lines.push(
+					truncated
+						? `  Inline comments (showing ${event.detail.comments.length} of ${total}):`
+						: `  Inline comments (${event.detail.comments.length}):`,
+				);
 				for (const comment of event.detail.comments) {
 					const loc = comment.path ? (comment.line ? `${comment.path}:${comment.line}` : comment.path) : "PR";
 					lines.push(`  - ${loc}:`);
 					for (const bodyLine of comment.body.trim().split(/\r?\n/)) {
 						lines.push(`      ${bodyLine}`);
 					}
+				}
+				if (truncated) {
+					missingDetails = true;
+					const commentsUrl = event.apiUrl ? `${event.apiUrl.replace(/\/+$/, "")}/comments` : undefined;
+					lines.push(
+						commentsUrl
+							? `  ${total - event.detail.comments.length} more inline comment(s) omitted (api_url: ${commentsUrl}).`
+							: `  ${total - event.detail.comments.length} more inline comment(s) omitted.`,
+					);
 				}
 			}
 		} else if (event.detail?.kind === "check_suite") {

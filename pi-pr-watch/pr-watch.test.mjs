@@ -360,6 +360,21 @@ test("CloudEvent parsing and check-suite wake filtering work as documented", () 
 	const partialMsg = formatEventBatchMessage(makePullRequestRef("alice", "demo", 42), [partialReview]);
 	assert.match(partialMsg, /Inline comments could not be pre-fetched \(api_url: .*\/reviews\/1\/comments\)/);
 	assert.match(partialMsg, /Some event payloads were not pre-fetched/);
+
+	const truncatedReview = {
+		...review,
+		detail: {
+			kind: "review",
+			author: "chatgpt-codex-connector[bot]",
+			state: "COMMENTED",
+			comments: [{ path: "a.ts", line: 1, body: "First" }],
+			totalComments: 25,
+		},
+	};
+	const truncatedMsg = formatEventBatchMessage(makePullRequestRef("alice", "demo", 42), [truncatedReview]);
+	assert.match(truncatedMsg, /Inline comments \(showing 1 of 25\):/);
+	assert.match(truncatedMsg, /24 more inline comment\(s\) omitted \(api_url: .*\/reviews\/1\/comments\)/);
+	assert.match(truncatedMsg, /Some event payloads were not pre-fetched/);
 });
 
 test("bot review state, GraphQL snapshot parsing, and compact footer badges cover every PR state", () => {
@@ -1035,7 +1050,7 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	assert.equal(snapshotCalls, callsAfterClean);
 
 	// 6) Pushing a new commit (head.changed) with a leftover bot THUMBS_UP from sha-1
-	// (no reviewInProgress and no sha-2 structured approval) does NOT falsely announce clean!
+	// still arms bounded probes (without falsely announcing clean).
 	snapshot = {
 		...snapshot,
 		headRefOid: "sha-2",
@@ -1043,12 +1058,16 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 		botApprovedClean: true,
 		botCommentApprovedClean: false,
 	};
+	const callsBeforePush = snapshotCalls;
 	h.spawned[0].child.emitEvent({
 		id: "head-stale-thumbs",
 		type: EVENT_HEAD_CHANGED,
 		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52" },
 	});
 	await new Promise((resolve) => setTimeout(resolve, 110));
+	// Bounded monitor actually ran probes (more than just the single head-change refresh)
+	// and did NOT falsely announce clean from the stale thumbs-up.
+	assert.ok(snapshotCalls >= callsBeforePush + 2);
 	assert.equal(h.sentMessages.length, 4);
 
 	// 7) Real bot review finding wakes with pre-fetched inline comment content and updates footer badge.
