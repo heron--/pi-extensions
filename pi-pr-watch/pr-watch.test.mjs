@@ -1213,6 +1213,43 @@ test("initial attach arms optimistic review checks and stale-commit bot reviews 
 	await h.emit("session_shutdown");
 });
 
+test("reaction-only approval appearing between probes wakes even when the eyes phase was missed", async (t) => {
+	let phase = 0;
+	const h = createHarness({
+		config: {
+			owners: ["alice"],
+			reviewCheckIntervalMs: 25,
+			reviewCheckMaxAttempts: 5,
+		},
+		deps: {
+			fetchPrSnapshot: async () => {
+				phase++;
+				// Initial attach sees an unapproved PR; by tick 1 the bot already finished with 👍 (never caught 👀).
+				return {
+					state: "open",
+					merged: false,
+					draft: false,
+					mergeable: "MERGEABLE",
+					mergeStateStatus: "CLEAN",
+					headRefOid: "sha-fast",
+					unresolvedThreads: 0,
+					reviewInProgress: false,
+					botApprovedClean: phase >= 2,
+					botCommentApprovedClean: false,
+				};
+			},
+		},
+	});
+	t.after(h.cleanup);
+
+	await h.emit("session_start", { reason: "startup" });
+	await h.command("watch-pr", "https://github.com/alice/demo/pull/89");
+	await new Promise((resolve) => setTimeout(resolve, 90));
+	assert.equal(h.sentMessages.length, 1);
+	assert.equal(h.sentMessages[0].message.details.cleanReview, true);
+	await h.emit("session_shutdown");
+});
+
 test("PR event card fits every terminal width without overflowing", () => {
 	const theme = testTheme();
 	const cases = [

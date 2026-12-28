@@ -157,6 +157,8 @@ interface ActiveWatch {
 	reviewMonitorTimer: ReturnType<typeof setTimeout> | null;
 	reviewMonitorAttempts: number;
 	reviewMonitorSawRunning: boolean;
+	/** True when we observed `!botApprovedClean` on the current head (so a new 👍 is a fresh transition). */
+	reviewMonitorSawUnapproved: boolean;
 	reviewMonitorExpectSoon: boolean;
 	reviewSubmittedHeads: Set<string>;
 	cleanReviewAnnouncedHeads: Set<string>;
@@ -621,6 +623,7 @@ export class PrWatchManager {
 			reviewMonitorTimer: null,
 			reviewMonitorAttempts: 0,
 			reviewMonitorSawRunning: false,
+			reviewMonitorSawUnapproved: false,
 			reviewMonitorExpectSoon: false,
 			reviewSubmittedHeads: new Set(),
 			cleanReviewAnnouncedHeads: new Set(),
@@ -750,11 +753,15 @@ export class PrWatchManager {
 
 		const headKey = snapshot.headRefOid ?? "__head__";
 		// For reaction-only approvals (without a head-pinned structured bot comment),
-		// require that we observed the review running in this cycle so a leftover
-		// thumbs-up from a previous commit cannot falsely approve a newly pushed head.
+		// require that we observed either the review running OR an unapproved baseline
+		// on this head (a false -> true transition), so a leftover thumbs-up from an
+		// earlier commit cannot falsely approve a newly pushed head while fast bots
+		// that finish between probes still wake the session.
 		const freshApproval =
 			snapshot.botApprovedClean &&
-			(snapshot.botCommentApprovedClean === true || watch.reviewMonitorSawRunning);
+			(snapshot.botCommentApprovedClean === true ||
+				watch.reviewMonitorSawRunning ||
+				watch.reviewMonitorSawUnapproved);
 		if (
 			freshApproval &&
 			!watch.reviewSubmittedHeads.has(headKey) &&
@@ -762,9 +769,13 @@ export class PrWatchManager {
 		) {
 			watch.cleanReviewAnnouncedHeads.add(headKey);
 			watch.reviewMonitorSawRunning = false;
+			watch.reviewMonitorSawUnapproved = false;
 			this.stopReviewMonitor(watch);
 			this.callbacks.onReviewCompletedClean?.(watch.pr, snapshot);
 			return;
+		}
+		if (!snapshot.botApprovedClean) {
+			watch.reviewMonitorSawUnapproved = true;
 		}
 
 		// If we probed optimistically (e.g. after gh pr ready or push) and no review bot
@@ -796,6 +807,9 @@ export class PrWatchManager {
 
 		if (snapshot.merged || snapshot.state?.toLowerCase() === "closed") {
 			return;
+		}
+		if (!snapshot.botApprovedClean) {
+			watch.reviewMonitorSawUnapproved = true;
 		}
 		if (snapshot.reviewInProgress) {
 			this.armReviewMonitor(watch, { sawRunning: true });
@@ -952,6 +966,7 @@ export class PrWatchManager {
 			// New commits pushed: start a fresh review cycle so prior head reactions
 			// cannot satisfy the new head's review check.
 			watch.reviewMonitorSawRunning = false;
+			watch.reviewMonitorSawUnapproved = false;
 			this.stopReviewMonitor(watch);
 			void this.refreshSnapshotQuietly(watch, { expectReviewSoon: true });
 			return;
