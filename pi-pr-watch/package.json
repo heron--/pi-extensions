@@ -1,0 +1,25 @@
+{
+	"name": "pi-pr-watch",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Pi extension: subscribes to GitHub Event Streams for pull requests opened by the agent and wakes the session when reviews, comments, check failures, or state changes arrive.",
+	"type": "module",
+	"main": "index.ts",
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"settings": [
+		{ "key": "autoWatch", "prompt": "Auto-subscribe when gh pr create opens a PR", "type": "boolean", "default": true },
+		{ "key": "timeout", "prompt": "How long to listen per PR (gh duration, e.g. 4h)", "type": "string", "default": "4h" },
+		{ "key": "wakeOnPassingChecks", "prompt": "Wake the agent on passing check suites", "type": "boolean", "default": false }
+	],
+	"keywords": [
+		"pi",
+		"pi-package",
+		"github",
+		"pull-request",
+		"event-streams"
+	]
+}

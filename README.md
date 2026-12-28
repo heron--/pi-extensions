@@ -24,6 +24,10 @@ Certainly some extensions had more intellectual engagement from me than others.
   able to set model and effort level at the same time. This takes over `/model` with a
   two-stage picker that sets the model and its thinking level in one flow, with
   type-to-filter, capability icons, and a pricing column.
+- **[pi-pr-watch](pi-pr-watch/README.md)** — Subscribes to GitHub Event Streams
+  (`gh event listen --follow`) when the agent opens a pull request and wakes the
+  session automatically on reviews, comments, check failures, merge conflicts,
+  and state changes instead of polling.
 - **[pi-recap](pi-recap/README.md)** — I took my own shot at the recaps that Claude code has.
   I made it rotate between the various cheap/fast models I have. It periodically writes
   durable, cursor-driven session recap logs with a rotating cheap model, and renders

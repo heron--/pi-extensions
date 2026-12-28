@@ -59,8 +59,8 @@ it. [`examples/`](examples/) has the default layout and a couple of variations.
 takes `maxWidth`, and either a `color` it is repainted in (the default) or
 `"presentation": "producer"` to keep the producer's styling.
 
-The default layout shows `pi-background-tasks`' `background-tasks` and
-`pi-write-lock`'s `write-lock` statuses.
+The default layout shows `pi-background-tasks`' `background-tasks`,
+`pi-pr-watch`'s `pr-watch`, and `pi-write-lock`'s `write-lock` statuses.
 
 ### Colors
 

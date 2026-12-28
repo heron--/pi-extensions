@@ -87,6 +87,7 @@ export const DEFAULT_LAYOUT_CONFIG = {
 		"pull-request",
 		"tokens",
 		{ status: "background-tasks", color: "accent" },
+		{ status: "pr-watch", color: "mdLink" },
 		{ status: "write-lock", color: "warning" },
 	],
 } as const;
