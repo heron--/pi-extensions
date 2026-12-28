@@ -450,6 +450,16 @@ export class PrWatchManager {
 		return true;
 	}
 
+	/**
+	 * Whether `author` is a confirmed non-bot actor matching the watch's
+	 * authenticated `gh` user (when configured). Unknown authorship never matches.
+	 */
+	private isConfirmedSelfAuthor(watch: ActiveWatch, author: string | undefined): boolean {
+		if (!author || isBotAuthor(author)) return false;
+		if (watch.ghUser && author.toLowerCase() !== watch.ghUser.toLowerCase()) return false;
+		return true;
+	}
+
 	/** Resolve a branch's or PR number's canonical URL using `gh pr view`. */
 	async resolvePr(cwd: string, selector: string | undefined, config: PrWatchConfig): Promise<PullRequestRef | null> {
 		if (selector) {
@@ -678,9 +688,14 @@ export class PrWatchManager {
 		}
 
 		const headKey = snapshot.headRefOid ?? "__head__";
-		if (
-			(watch.reviewMonitorSawRunning || watch.reviewMonitorExpectSoon) &&
+		// For reaction-only approvals (without a head-pinned structured bot comment),
+		// require that we observed the review running in this cycle so a leftover
+		// thumbs-up from a previous commit cannot falsely approve a newly pushed head.
+		const freshApproval =
 			snapshot.botApprovedClean &&
+			(snapshot.botCommentApprovedClean === true || watch.reviewMonitorSawRunning);
+		if (
+			freshApproval &&
 			!watch.reviewSubmittedHeads.has(headKey) &&
 			!watch.cleanReviewAnnouncedHeads.has(headKey)
 		) {
@@ -871,7 +886,10 @@ export class PrWatchManager {
 		}
 
 		if (event.type === EVENT_HEAD_CHANGED) {
-			// New commits pushed: refresh PR state quietly and watch for re-triggered bot reviews.
+			// New commits pushed: start a fresh review cycle so prior head reactions
+			// cannot satisfy the new head's review check.
+			watch.reviewMonitorSawRunning = false;
+			this.stopReviewMonitor(watch);
 			void this.refreshSnapshotQuietly(watch, { expectReviewSoon: true });
 			return;
 		}
@@ -949,18 +967,21 @@ export class PrWatchManager {
 					continue;
 				}
 				const author = event.detail?.kind === "comment" ? event.detail.author : undefined;
-				if (!isBotAuthor(author) && this.consumeAgentAction("comment", watch.pr.number)) {
+				if (this.isConfirmedSelfAuthor(watch, author) && this.consumeAgentAction("comment", watch.pr.number)) {
 					continue;
 				}
 			} else if (event.type === EVENT_REVIEW_SUBMITTED) {
 				const author = event.detail?.kind === "review" ? event.detail.author : undefined;
-				if (!isBotAuthor(author) && this.consumeAgentAction("review", watch.pr.number)) {
+				if (this.isConfirmedSelfAuthor(watch, author) && this.consumeAgentAction("review", watch.pr.number)) {
 					continue;
 				}
-				// A real review arrived: stop any in-progress clean-review monitor for this commit.
-				watch.reviewSubmittedHeads.add(prState?.headRefOid ?? "__head__");
-				watch.reviewMonitorSawRunning = false;
-				this.stopReviewMonitor(watch);
+				// Only an automated reviewer's submission concludes the bot-review monitor;
+				// an unrelated human review must not suppress a bot's later reaction sign-off.
+				if (isBotAuthor(author)) {
+					watch.reviewSubmittedHeads.add(prState?.headRefOid ?? "__head__");
+					watch.reviewMonitorSawRunning = false;
+					this.stopReviewMonitor(watch);
+				}
 			} else if (event.type === EVENT_STATE_CHANGED) {
 				if (!isClosedOrMerged && this.consumeAgentAction("state", watch.pr.number)) {
 					if (prState && !prState.draft) expectReviewSoon = true;

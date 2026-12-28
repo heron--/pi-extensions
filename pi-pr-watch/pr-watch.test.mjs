@@ -358,13 +358,30 @@ test("bot review state, GraphQL snapshot parsing, and compact footer badges cove
 		headRefOid: "abc1234567",
 		reviewThreads: { nodes: [] },
 		commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
-		reactions: { nodes: [{ content: "THUMBS_UP" }] },
+		reactions: { nodes: [{ content: "THUMBS_UP", user: { login: "chatgpt-codex-connector[bot]" } }] },
 		comments: { nodes: [{ body: cleanBody }] },
 	};
 
 	const readySnap = buildPrSnapshot(baseNode);
 	assert.equal(readySnap?.botApprovedClean, true);
+	assert.equal(readySnap?.botCommentApprovedClean, true);
 	assert.equal(formatPrStateBadge(readySnap), "ready");
+
+	// Human THUMBS_UP and EYES reactions do not count as automated bot review state.
+	const humanReactionSnap = buildPrSnapshot({
+		...baseNode,
+		mergeStateStatus: "BLOCKED",
+		reactions: {
+			nodes: [
+				{ content: "THUMBS_UP", user: { login: "alice" } },
+				{ content: "EYES", user: { login: "bob" } },
+			],
+		},
+		comments: { nodes: [] },
+	});
+	assert.equal(humanReactionSnap?.reviewInProgress, false);
+	assert.equal(humanReactionSnap?.botApprovedClean, false);
+	assert.equal(formatPrStateBadge(humanReactionSnap), undefined);
 
 	assert.equal(formatPrStateBadge(buildPrSnapshot({ ...baseNode, isDraft: true })), "draft");
 	assert.equal(formatPrStateBadge(buildPrSnapshot({ ...baseNode, mergeable: "CONFLICTING" })), "conflict");
@@ -391,7 +408,7 @@ test("bot review state, GraphQL snapshot parsing, and compact footer badges cove
 		formatPrStateBadge(
 			buildPrSnapshot({
 				...baseNode,
-				reactions: { nodes: [{ content: "EYES" }] },
+				reactions: { nodes: [{ content: "EYES", user: { login: "chatgpt-codex-connector[bot]" } }] },
 				comments: { nodes: [{ body: runningBody }] },
 			}),
 		),
@@ -839,6 +856,7 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	const h = createHarness({
 		config: {
 			owners: ["alice"],
+			ghUsers: { alice: "alice" },
 			reviewCheckIntervalMs: 30,
 			reviewCheckMaxAttempts: 5,
 		},
@@ -858,6 +876,12 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 						state: "COMMENTED",
 						comments: [{ path: "index.ts", line: 10, body: "Fixed" }],
 					};
+				}
+				if (event.id === "other-user-comment-1") {
+					return { kind: "comment", author: "bob", body: "Can you check this?" };
+				}
+				if (event.id === "human-review-1") {
+					return { kind: "review", author: "bob", state: "COMMENTED", body: "LGTM", comments: [] };
 				}
 				if (event.id === "bot-finding-1") {
 					return {
@@ -905,7 +929,8 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	await flushMicrotasks();
 	assert.equal(h.sentMessages.length, 0);
 
-	// 3) Agent replies to a review comment -> non-bot review echo suppressed, while bot review still wakes!
+	// 3) Agent replies to a review comment -> confirmed self-author review echo is suppressed,
+	// while another user's comment or an unknown-author fetch failure is NEVER suppressed.
 	await h.emit("tool_result", {
 		toolName: "bash",
 		isError: false,
@@ -920,7 +945,36 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	await flushMicrotasks();
 	assert.equal(h.sentMessages.length, 0);
 
-	// 4) Bounded review monitor sees bot finish clean (THUMBS_UP / completed) -> updates footer to `ready` and wakes once!
+	await h.emit("tool_result", {
+		toolName: "bash",
+		isError: false,
+		input: { command: "gh pr comment 52 --body 'mine'" },
+		content: [{ type: "text", text: "ok\n" }],
+	});
+	h.spawned[0].child.emitEvent({
+		id: "other-user-comment-1",
+		type: EVENT_COMMENT_CREATED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/issues/comments/2" },
+	});
+	h.spawned[0].child.emitEvent({
+		id: "unknown-author-comment-1",
+		type: EVENT_COMMENT_CREATED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/issues/comments/3" },
+	});
+	await flushMicrotasks();
+	assert.equal(h.sentMessages.length, 2);
+
+	// 4) Unrelated human review while bot review is running still wakes, and does NOT block
+	// subsequent clean bot review completion!
+	h.spawned[0].child.emitEvent({
+		id: "human-review-1",
+		type: EVENT_REVIEW_SUBMITTED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52/reviews/human" },
+	});
+	await flushMicrotasks();
+	assert.equal(h.sentMessages.length, 3);
+
+	// 5) Bounded review monitor sees bot finish clean (THUMBS_UP / completed) -> updates footer to `ready` and wakes once!
 	snapshot = {
 		...snapshot,
 		reviewInProgress: false,
@@ -928,16 +982,33 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 	};
 	await new Promise((resolve) => setTimeout(resolve, 90));
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · ready`)}`);
-	assert.equal(h.sentMessages.length, 1);
-	assert.equal(h.sentMessages[0].message.details.cleanReview, true);
-	assert.match(h.sentMessages[0].message.content, /Automated review completed with no findings/);
+	assert.equal(h.sentMessages.length, 4);
+	assert.equal(h.sentMessages[3].message.details.cleanReview, true);
+	assert.match(h.sentMessages[3].message.content, /Automated review completed with no findings/);
 
 	// Timer stopped after clean completion: snapshotCalls should not keep growing.
 	const callsAfterClean = snapshotCalls;
 	await new Promise((resolve) => setTimeout(resolve, 80));
 	assert.equal(snapshotCalls, callsAfterClean);
 
-	// 5) Real bot review finding wakes with pre-fetched inline comment content and updates footer badge.
+	// 6) Pushing a new commit (head.changed) with a leftover bot THUMBS_UP from sha-1
+	// (no reviewInProgress and no sha-2 structured approval) does NOT falsely announce clean!
+	snapshot = {
+		...snapshot,
+		headRefOid: "sha-2",
+		reviewInProgress: false,
+		botApprovedClean: true,
+		botCommentApprovedClean: false,
+	};
+	h.spawned[0].child.emitEvent({
+		id: "head-stale-thumbs",
+		type: EVENT_HEAD_CHANGED,
+		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52" },
+	});
+	await new Promise((resolve) => setTimeout(resolve, 110));
+	assert.equal(h.sentMessages.length, 4);
+
+	// 7) Real bot review finding wakes with pre-fetched inline comment content and updates footer badge.
 	snapshot = { ...snapshot, unresolvedThreads: 1, botApprovedClean: false };
 	h.spawned[0].child.emitEvent({
 		id: "bot-finding-1",
@@ -945,20 +1016,20 @@ test("pre-fetching, placeholder suppression, self-echo suppression, and bounded 
 		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52/reviews/2" },
 	});
 	await flushMicrotasks();
-	assert.equal(h.sentMessages.length, 2);
-	assert.match(h.sentMessages[1].message.content, /index\.ts:42:/);
-	assert.match(h.sentMessages[1].message.content, /Check null\./);
+	assert.equal(h.sentMessages.length, 5);
+	assert.match(h.sentMessages[4].message.content, /index\.ts:42:/);
+	assert.match(h.sentMessages[4].message.content, /Check null\./);
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · 1 comment`)}`);
 
-	// 6) head.changed refreshes state quietly without waking the model.
-	snapshot = { ...snapshot, unresolvedThreads: 0, checkRollup: "PENDING" };
+	// 8) head.changed refreshes state quietly without waking the model.
+	snapshot = { ...snapshot, headRefOid: "sha-3", unresolvedThreads: 0, checkRollup: "PENDING" };
 	h.spawned[0].child.emitEvent({
 		id: "head-1",
 		type: EVENT_HEAD_CHANGED,
 		data: { api_url: "https://api.github.com/repos/alice/demo/pulls/52" },
 	});
 	await flushMicrotasks();
-	assert.equal(h.sentMessages.length, 2);
+	assert.equal(h.sentMessages.length, 5);
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr52, `${PR_ICON} #52 · ci …`)}`);
 
 	await h.emit("session_shutdown");

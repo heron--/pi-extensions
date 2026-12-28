@@ -85,6 +85,8 @@ export interface PullRequestSnapshot extends PullRequestStateSummary {
 	unresolvedThreads?: number;
 	reviewInProgress?: boolean;
 	botApprovedClean?: boolean;
+	/** True when a structured bot review summary explicitly marked the current head commit clean. */
+	botCommentApprovedClean?: boolean;
 	botHasUnresolvedFindings?: boolean;
 }
 
@@ -500,15 +502,17 @@ export function buildPrSnapshot(raw: unknown): PullRequestSnapshot | undefined {
 		if (typeof rollupState === "string" && rollupState) checkRollup = rollupState.toUpperCase();
 	}
 
-	let hasEyes = false;
-	let hasThumbsUp = false;
+	let hasBotEyes = false;
+	let hasBotThumbsUp = false;
 	const reactionNodes = (pr.reactions as { nodes?: unknown } | undefined)?.nodes;
 	if (Array.isArray(reactionNodes)) {
 		for (const node of reactionNodes) {
 			if (!node || typeof node !== "object") continue;
-			const content = (node as { content?: unknown }).content;
-			if (content === "EYES") hasEyes = true;
-			if (content === "THUMBS_UP") hasThumbsUp = true;
+			const reaction = node as { content?: unknown; user?: { login?: unknown } | null };
+			const actor = typeof reaction.user?.login === "string" ? reaction.user.login : undefined;
+			if (!isBotAuthor(actor)) continue;
+			if (reaction.content === "EYES") hasBotEyes = true;
+			if (reaction.content === "THUMBS_UP") hasBotThumbsUp = true;
 		}
 	}
 
@@ -518,8 +522,8 @@ export function buildPrSnapshot(raw: unknown): PullRequestSnapshot | undefined {
 		: [];
 	const botState = parseBotReviewState(commentList, headRefOid);
 
-	const reviewInProgress = botState.running || hasEyes;
-	const botApprovedClean = !reviewInProgress && (botState.completedClean || (!botState.hasUnresolvedFindings && hasThumbsUp));
+	const reviewInProgress = botState.running || hasBotEyes;
+	const botApprovedClean = !reviewInProgress && (botState.completedClean || (!botState.hasUnresolvedFindings && hasBotThumbsUp));
 
 	return {
 		state,
@@ -533,6 +537,7 @@ export function buildPrSnapshot(raw: unknown): PullRequestSnapshot | undefined {
 		unresolvedThreads,
 		reviewInProgress,
 		botApprovedClean,
+		botCommentApprovedClean: botState.completedClean,
 		botHasUnresolvedFindings: botState.hasUnresolvedFindings,
 	};
 }
