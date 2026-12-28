@@ -65,6 +65,19 @@ export interface ConversationNoticeItem {
 	text: string;
 }
 
+/** Pull request event stream notification from `pi-pr-watch`. */
+export interface ConversationPrEventItem {
+	role: "pr-event";
+	title: string;
+	repo?: string;
+	url?: string;
+	events: string[];
+	cleanReview?: boolean;
+	state?: string;
+	stoppedReason?: string;
+	timestamp?: number;
+}
+
 export type ConversationItem =
 	| ConversationMessageItem
 	| ConversationActivityItem
@@ -72,7 +85,8 @@ export type ConversationItem =
 	| ConversationAgentEndItem
 	| ConversationQuestionsItem
 	| ConversationAnswersItem
-	| ConversationNoticeItem;
+	| ConversationNoticeItem
+	| ConversationPrEventItem;
 
 export interface ConversationStats {
 	userMessages: number;
@@ -106,6 +120,10 @@ function assistantModelId(message: Extract<AgentMessage, { role: "assistant" }>)
 }
 
 const QUESTION_TOOL = "ask_user_question";
+const PR_WATCH_EVENT_TYPE = "pr-watch-event";
+const LINK_OPEN = "\x1b]8;;";
+const LINK_CLOSE = "\x1b]8;;\x07";
+const HTTP_URL_RE = /^https?:\/\/[^\s\x00-\x1f\x7f-\x9f]+$/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -373,6 +391,205 @@ function appendConversationMessage(message: AgentMessage, items: ConversationIte
 	items.push(item);
 }
 
+function firstPreviewLine(value: unknown, maxChars = 72): string | undefined {
+	if (typeof value !== "string") return undefined;
+	for (const rawLine of safeText(value).split("\n")) {
+		const cleaned = rawLine.replace(/<!--[\s\S]*?-->/g, "").trim();
+		if (!cleaned) continue;
+		return cleaned.length <= maxChars ? cleaned : `${cleaned.slice(0, maxChars - 1)}…`;
+	}
+	return undefined;
+}
+
+function prStateBadge(state: Record<string, unknown>): string | undefined {
+	const rawState = typeof state.state === "string" ? state.state.toLowerCase() : undefined;
+	if (state.merged === true || rawState === "merged") return "merged";
+	if (rawState === "closed") return "closed";
+	if (state.draft === true) return "draft";
+	const mergeable = typeof state.mergeable === "string" ? state.mergeable.toUpperCase() : undefined;
+	const mergeStatus = typeof state.mergeStateStatus === "string" ? state.mergeStateStatus.toUpperCase() : undefined;
+	if (mergeable === "CONFLICTING" || mergeStatus === "DIRTY") return "conflict";
+	const rollup = typeof state.checkRollup === "string" ? state.checkRollup.toUpperCase() : undefined;
+	if (rollup === "FAILURE" || rollup === "ERROR") return "ci ✗";
+	if (typeof state.unresolvedThreads === "number" && state.unresolvedThreads > 0) {
+		return state.unresolvedThreads === 1 ? "1 comment" : `${state.unresolvedThreads} comments`;
+	}
+	const decision = typeof state.reviewDecision === "string" ? state.reviewDecision.toUpperCase() : undefined;
+	if (decision === "CHANGES_REQUESTED") return "changes requested";
+	if (state.botHasUnresolvedFindings === true) return "review findings";
+	if (state.reviewInProgress === true) return "reviewing";
+	if (rollup === "PENDING" || rollup === "EXPECTED") return "ci …";
+	const checksOk = !rollup || rollup === "SUCCESS";
+	const noBlocking = decision !== "REVIEW_REQUIRED" && decision !== "CHANGES_REQUESTED";
+	if (mergeStatus === "CLEAN" || (checksOk && noBlocking && (decision === "APPROVED" || state.botApprovedClean === true))) {
+		return "ready";
+	}
+	return undefined;
+}
+
+function formatPrStateLine(state: unknown): string | undefined {
+	if (!isRecord(state)) return undefined;
+	const rawState = typeof state.state === "string" ? state.state.toLowerCase() : undefined;
+	if (state.merged === true || rawState === "merged") return "merged";
+	if (rawState === "closed") return "closed";
+	const badge = prStateBadge(state);
+	if (rawState === "open") {
+		if (state.draft === true) return "open (draft)";
+		if (badge === "ready") return "open · ready to merge";
+		if (badge) return `open · ${badge}`;
+		return "open (ready)";
+	}
+	return oneLine(state.state);
+}
+
+function describePrEventEntry(rawEvent: unknown, prState: Record<string, unknown> | undefined): string | undefined {
+	if (!isRecord(rawEvent) || typeof rawEvent.type !== "string") return undefined;
+	const type = rawEvent.type.trim();
+	const detail = isRecord(rawEvent.detail) ? rawEvent.detail : undefined;
+
+	switch (type) {
+		case "com.github.pull_request.review.submitted.v1": {
+			if (detail?.kind === "review") {
+				const author = oneLine(detail.author);
+				const by = author ? ` by ${author}` : "";
+				const comments = Array.isArray(detail.comments) ? detail.comments.length : 0;
+				const countSuffix = comments > 0 ? ` (${comments} inline ${comments === 1 ? "comment" : "comments"})` : "";
+				switch (typeof detail.state === "string" ? detail.state.toUpperCase() : "") {
+					case "APPROVED":
+						return `Approved${by}${countSuffix}`;
+					case "CHANGES_REQUESTED":
+						return `Changes requested${by}${countSuffix}`;
+					case "DISMISSED":
+						return `Review${by} dismissed`;
+					default:
+						return `Review${by}${countSuffix}`;
+				}
+			}
+			return "Review submitted";
+		}
+		case "com.github.pull_request.comment.created.v1": {
+			if (detail?.kind === "comment") {
+				const author = oneLine(detail.author);
+				const header = author ? `Comment from ${author}` : "New comment";
+				const preview = firstPreviewLine(detail.body);
+				return preview ? `${header}: ${preview}` : header;
+			}
+			return "New comment";
+		}
+		case "com.github.pull_request.state.changed.v1": {
+			if (prState?.merged === true) return "Pull request merged";
+			if (typeof prState?.state === "string" && prState.state.toLowerCase() === "closed") return "Pull request closed";
+			if (prState?.draft === true) return "Converted to draft";
+			if (prState?.draft === false) return "Marked ready for review";
+			return "Pull request state changed";
+		}
+		case "com.github.pull_request.check_suite.status.changed.v1": {
+			if (detail?.kind === "check_suite" && Array.isArray(detail.failedRuns) && detail.failedRuns.length > 0) {
+				const names = detail.failedRuns
+					.filter(isRecord)
+					.map((run) => oneLine(run.name))
+					.filter((name): name is string => Boolean(name));
+				if (names.length > 0) {
+					const shown = names.slice(0, 2);
+					const extra = names.length > 2 ? ` +${names.length - 2}` : "";
+					return `CI failed: ${shown.join(", ")}${extra}`;
+				}
+			}
+			const conclusion = typeof rawEvent.conclusion === "string" ? rawEvent.conclusion.toLowerCase() : "";
+			if (conclusion === "failure" || conclusion === "error" || conclusion === "startup_failure") return "CI check failed";
+			if (conclusion === "timed_out") return "CI check timed out";
+			if (conclusion === "cancelled") return "CI check cancelled";
+			if (conclusion === "action_required") return "CI check requires action";
+			if (conclusion === "success") return "CI checks passed";
+			if (conclusion === "skipped") return "CI checks skipped";
+			if (conclusion === "neutral") return "CI checks neutral";
+			return conclusion ? `CI check finished (${oneLine(conclusion) ?? conclusion})` : "CI check suite updated";
+		}
+		case "com.github.pull_request.merge_conflict.v1":
+			return "Merge conflict detected";
+		case "com.github.pull_request.head.changed.v1":
+			return "New commits pushed";
+		default:
+			return oneLine(type.replace(/^com\.github\.pull_request\./, "").replace(/\.v\d+$/, ""));
+	}
+}
+
+function customContentText(content: unknown): string {
+	if (typeof content === "string") return safeText(content);
+	if (!Array.isArray(content)) return "";
+	return safeText(
+		content
+			.filter((block): block is { type: "text"; text: string } => isRecord(block) && block.type === "text" && typeof block.text === "string")
+			.map((block) => block.text)
+			.join("\n"),
+	);
+}
+
+/** Extract a visible PR event item from a `pr-watch-event` custom_message entry. */
+export function prEventItem(entry: Extract<SessionEntry, { type: "custom_message" }>): ConversationPrEventItem | undefined {
+	if (entry.customType !== PR_WATCH_EVENT_TYPE || !entry.display) return undefined;
+	const timestamp = entryTime(entry);
+	const details = isRecord(entry.details) ? entry.details : undefined;
+	const pr = details && isRecord(details.pr) ? details.pr : undefined;
+
+	const number = typeof pr?.number === "number" && Number.isInteger(pr.number) && pr.number > 0 ? pr.number : undefined;
+	const owner = oneLine(pr?.owner);
+	const repoName = oneLine(pr?.repo);
+	const repo = owner && repoName ? `${owner}/${repoName}` : undefined;
+	const rawUrl = typeof pr?.url === "string" ? pr.url.trim() : undefined;
+	const url = rawUrl && HTTP_URL_RE.test(rawUrl) ? rawUrl : undefined;
+	const prState = details && isRecord(details.prState) ? details.prState : undefined;
+	const cleanReview = details?.cleanReview === true;
+	const state = formatPrStateLine(prState);
+	const stoppedReason = oneLine(details?.stoppedReason);
+
+	const events: string[] = [];
+	if (details && Array.isArray(details.events)) {
+		for (const rawEvent of details.events) {
+			const label = describePrEventEntry(rawEvent, prState);
+			if (label) events.push(label);
+		}
+	}
+
+	if (events.length === 0 && !cleanReview) {
+		const fallbackLines = customContentText(entry.content)
+			.split("\n")
+			.map((line) => line.trim())
+			.filter((line) => line.startsWith("- "))
+			.map((line) => line.slice(2).replace(/\s*\|\s*(?:api_url|at)\b.*$/, "").trim())
+			.filter(Boolean);
+		events.push(...fallbackLines);
+	}
+
+	if (events.length === 0 && !cleanReview && !state && !stoppedReason) return undefined;
+
+	return {
+		role: "pr-event",
+		title: number !== undefined ? `PR #${number}` : "PR Event",
+		...(repo ? { repo } : {}),
+		...(url ? { url } : {}),
+		events,
+		...(cleanReview ? { cleanReview: true } : {}),
+		...(state ? { state } : {}),
+		...(stoppedReason ? { stoppedReason } : {}),
+		...(timestamp !== undefined ? { timestamp } : {}),
+	};
+}
+
+function appendPrEventEntry(
+	entry: Extract<SessionEntry, { type: "custom_message" }>,
+	items: ConversationItem[],
+	pending: PendingState,
+): void {
+	const item = prEventItem(entry);
+	if (!item) return;
+	closeAgentSection(items, pending);
+	pending.turnStart = item.timestamp;
+	pending.agentEnd = undefined;
+	pending.handedBack = false;
+	items.push(item);
+}
+
 function buildConversation(entries: readonly SessionEntry[]): {
 	items: ConversationItem[];
 	persisted: Set<AgentMessage>;
@@ -382,6 +599,10 @@ function buildConversation(entries: readonly SessionEntry[]): {
 	const persisted = new Set<AgentMessage>();
 	const pendingActivity = pendingState();
 	for (const entry of entries) {
+		if (entry.type === "custom_message") {
+			appendPrEventEntry(entry, items, pendingActivity);
+			continue;
+		}
 		if (entry.type !== "message") continue;
 		persisted.add(entry.message);
 		appendConversationMessage(entry.message, items, pendingActivity, entryTime(entry));
@@ -526,6 +747,45 @@ function renderAnswers(item: ConversationAnswersItem, contentWidth: number, them
 	return rows;
 }
 
+function renderPrEventHeader(
+	item: ConversationPrEventItem,
+	width: number,
+	theme: Theme,
+	hasPriorMessage: boolean,
+): string[] {
+	const lines = [paneRow("", width)];
+	if (hasPriorMessage) lines.push(paneRow("", width));
+	const contentWidth = Math.max(1, width - ROW_GUTTER * 2);
+	const styledTitle = theme.fg("mdLink", theme.bold(item.title));
+	const title = item.url ? `${LINK_OPEN}${item.url}\x07${styledTitle}${LINK_CLOSE}` : styledTitle;
+	const detail = item.repo ? ` ${theme.fg("dim", `· ${item.repo}`)}` : "";
+	const timestamp = messageTimestamp(item.timestamp);
+	const stamp = timestamp ? ` ${theme.fg("dim", timestamp)}` : "";
+	for (const wrapped of wrapTextWithAnsi(title + detail + stamp, contentWidth)) {
+		const closed = item.url && wrapped.includes(LINK_OPEN) && !wrapped.endsWith(LINK_CLOSE) ? `${wrapped}${LINK_CLOSE}` : wrapped;
+		lines.push(paneRow(closed, width));
+	}
+	lines.push(paneRow(theme.fg("mdLink", "─".repeat(contentWidth)), width));
+	return lines;
+}
+
+function renderPrEventBody(item: ConversationPrEventItem, contentWidth: number, theme: Theme): string[] {
+	const rows: string[] = [];
+	if (item.cleanReview) {
+		rows.push(...hangingRows(`${theme.fg("success", "✓")} `, "Automated review completed with no findings", 2, contentWidth));
+	}
+	for (const summary of item.events) {
+		rows.push(...hangingRows(`${theme.fg("mdLink", "•")} `, summary, 2, contentWidth));
+	}
+	if (item.state) {
+		rows.push(...wrapTextWithAnsi(`${theme.fg("dim", "State:")} ${item.state}`, contentWidth));
+	}
+	if (item.stoppedReason) {
+		rows.push(...wrapTextWithAnsi(theme.fg("dim", theme.italic(item.stoppedReason)), contentWidth));
+	}
+	return rows;
+}
+
 function renderItems(messages: readonly ConversationItem[], width: number, theme: Theme, hasPriorContent = false): string[] {
 	const lines: string[] = [];
 	const contentWidth = Math.max(1, width - ROW_GUTTER * 2);
@@ -534,6 +794,12 @@ function renderItems(messages: readonly ConversationItem[], width: number, theme
 		for (const wrapped of wrapTextWithAnsi(text, contentWidth)) lines.push(paneRow(wrapped, width));
 	};
 	for (const message of messages) {
+		if (message.role === "pr-event") {
+			lines.push(...renderPrEventHeader(message, width, theme, hasContent));
+			hasContent = true;
+			for (const row of renderPrEventBody(message, contentWidth, theme)) lines.push(paneRow(row, width));
+			continue;
+		}
 		if (message.role === "questions") {
 			lines.push(paneRow("", width));
 			for (const row of renderQuestions(message, contentWidth, theme)) lines.push(paneRow(row, width));
@@ -689,6 +955,10 @@ export class ConversationPane implements Component {
 			if (history && appended) {
 				const appendedItems: ConversationItem[] = [];
 				for (const entry of appended) {
+					if (entry.type === "custom_message") {
+						appendPrEventEntry(entry, appendedItems, history.pendingActivity);
+						continue;
+					}
 					if (entry.type !== "message") continue;
 					history.persisted.add(entry.message);
 					appendConversationMessage(entry.message, appendedItems, history.pendingActivity, entryTime(entry));

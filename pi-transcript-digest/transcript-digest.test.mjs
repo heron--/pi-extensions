@@ -10,7 +10,7 @@ initTheme("dark");
 
 const theme = {
 	fg(color, text) {
-		const code = { accent: 35, success: 32, warning: 33, muted: 90, dim: 90, border: 90, syntaxType: 34 }[color] ?? 39;
+		const code = { accent: 35, success: 32, warning: 33, muted: 90, dim: 90, border: 90, syntaxType: 34, mdLink: 36 }[color] ?? 39;
 		return `\x1b[${code}m${text}\x1b[0m`;
 	},
 	bold(text) { return `\x1b[1m${text}\x1b[22m`; },
@@ -1112,4 +1112,97 @@ test("incompatible or regular layouts remain untouched", () => {
 	renderer.layoutRoot = new Container();
 	assert.equal(layout.enable(), "unsupported-layout");
 	assert(renderer.layoutRoot instanceof Container);
+});
+
+test("PR events appear in the digest in mdLink blue, close the prior agent section, and skip hidden entries", () => {
+	const prReviewEntry = {
+		type: "custom_message",
+		id: "3",
+		parentId: "2",
+		timestamp: "2026-12-28T19:44:00.000Z",
+		customType: "pr-watch-event",
+		display: true,
+		content: "[pi-pr-watch] update",
+		details: {
+			pr: { owner: "alice", repo: "demo", number: 77, url: "https://github.com/alice/demo/pull/77", short: "alice/demo#77" },
+			events: [
+				{
+					type: "com.github.pull_request.review.submitted.v1",
+					detail: {
+						kind: "review",
+						author: "chatgpt-codex-connector[bot]",
+						state: "COMMENTED",
+						comments: [{ path: "index.ts", line: 10, body: "Fix edge case" }],
+					},
+				},
+			],
+			prState: { state: "open", merged: false, draft: false, unresolvedThreads: 1 },
+		},
+	};
+	const hiddenErrorEntry = {
+		type: "custom_message",
+		id: "4",
+		parentId: "3",
+		timestamp: "2026-12-28T19:44:10.000Z",
+		customType: "pr-watch-event",
+		display: false,
+		content: "[pi-pr-watch] error",
+	};
+	const cleanReviewEntry = {
+		type: "custom_message",
+		id: "6",
+		parentId: "5",
+		timestamp: "2026-12-28T19:46:00.000Z",
+		customType: "pr-watch-event",
+		display: true,
+		content: "[pi-pr-watch] clean",
+		details: {
+			pr: { owner: "alice", repo: "demo", number: 77, url: "https://github.com/alice/demo/pull/77", short: "alice/demo#77" },
+			events: [],
+			cleanReview: true,
+			prState: { state: "open", merged: false, draft: false, mergeStateStatus: "CLEAN", botApprovedClean: true },
+		},
+	};
+
+	const entries = [
+		entry("1", user("open the PR")),
+		entry("2", assistant([{ type: "text", text: "Opened PR #77." }])),
+		prReviewEntry,
+		hiddenErrorEntry,
+		entry("5", assistant([{ type: "text", text: "Fixed the finding." }])),
+	];
+
+	const items = conversationItems(entries);
+	assert.deepEqual(
+		items.map((item) => item.role),
+		["user", "agent-start", "assistant", "agent-end", "pr-event", "agent-start", "assistant"],
+	);
+	const prItem = items.find((item) => item.role === "pr-event");
+	assert.equal(prItem.title, "PR #77");
+	assert.equal(prItem.repo, "alice/demo");
+	assert.deepEqual(prItem.events, ["Review by chatgpt-codex-connector[bot] (1 inline comment)"]);
+	assert.equal(prItem.state, "open · 1 comment");
+
+	const pane = new ConversationPane(session(entries), theme);
+	for (const width of [18, 24, 40, 80]) {
+		const lines = pane.render(width);
+		assert(lines.every((row) => visibleWidth(row) === width), `width=${width}`);
+		assert(lines.every((row) => row.startsWith("  ") && row.endsWith("  ")), `gutters width=${width}`);
+	}
+
+	const rendered80 = pane.render(80);
+	const joined = rendered80.join("\n");
+	const plain = stripTerminalSequences(joined);
+	assert.ok(joined.includes("\x1b[36m"), "PR event header, rule, and bullet use mdLink blue");
+	assert.ok(joined.includes("\x1b]8;;https://github.com/alice/demo/pull/77\x07"), "PR #77 title links to PR URL");
+	assert.ok(plain.includes("PR #77 · alice/demo"), plain);
+	assert.ok(plain.includes("Review by chatgpt-codex-connector[bot] (1 inline comment)"), plain);
+	assert.ok(plain.includes("State: open · 1 comment"), plain);
+	assert.ok(!plain.includes("[pi-pr-watch] error"), "display:false entries stay hidden");
+
+	// Incremental branch append renders the newly appended clean-review entry too.
+	entries.push(cleanReviewEntry);
+	const afterAppend = stripTerminalSequences(pane.render(80).join("\n"));
+	assert.ok(afterAppend.includes("Automated review completed with no findings"), afterAppend);
+	assert.ok(afterAppend.includes("State: open · ready to merge"), afterAppend);
 });

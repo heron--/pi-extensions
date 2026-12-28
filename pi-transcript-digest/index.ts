@@ -50,6 +50,7 @@ export default function transcriptDigestExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("message_end", ({ message }) => {
 		if (message.role === "user" || message.role === "assistant") pane?.setLive(message);
+		else if (message.role === "custom") pane?.refresh();
 	});
 	pi.on("agent_start", () => pane?.setAgentRunning(true));
 	pi.on("agent_end", () => {
