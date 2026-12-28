@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
-import { truncateToWidth } from "@earendil-works/pi-tui";
+import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	CORNER_BL,
 	CORNER_BR,
@@ -11,7 +11,6 @@ import {
 	labelRuleRow,
 	railRow,
 } from "../lib/box.ts";
-import { visibleWidth } from "@earendil-works/pi-tui";
 import { icon, refreshIconsForSession } from "../lib/icons.ts";
 import {
 	configPath,
@@ -116,18 +115,46 @@ export function prWatchStatusText(
 	return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
+function hasExpandableContent(details: PrEventMessageDetails): boolean {
+	return details.events.some((event) => Boolean(event.detail || event.apiUrl || event.time));
+}
+
+function cleanReviewPreviewLine(line: string): string {
+	return line
+		.replace(/<!--[\s\S]*?-->/g, "")
+		.replace(/!\[([^\]]*?)\s*Badge\]\([^)]*\)/gi, "[$1]")
+		.replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+		.replace(/<\/?sub>/gi, "")
+		.replace(/\*\*/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
 /**
  * Render one PR event notification card in the shared house box style:
  * `mdLink` blue rules, rails, and bold clickable title on `userMessageBg`.
+ * Left-clicking anywhere on the card toggles its expanded details (leaving
+ * drag/selection, wheel scrolling, and modified clicks untouched).
  */
 export function renderPrEventCard(
 	details: PrEventMessageDetails,
 	expanded: boolean,
 	theme: Theme,
-	expandHint?: string,
+	onToggle?: (nextExpanded: boolean) => void,
 ): Component {
+	let isExpanded = expanded;
+	const expandable = hasExpandableContent(details);
+
 	return {
 		invalidate() {},
+		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+			if (!expandable) return undefined;
+			if (event.type !== "click" || event.button !== "left") return undefined;
+			if (event.ctrl || event.alt || event.shift) return undefined;
+			isExpanded = !isExpanded;
+			onToggle?.(isExpanded);
+			return { handled: true, render: true };
+		},
 		render(width: number): string[] {
 			if (width < MIN_BOX_WIDTH) {
 				const summary = details.cleanReview
@@ -169,7 +196,6 @@ export function renderPrEventCard(
 				),
 			];
 
-			let hasExpandableMeta = false;
 			if (details.cleanReview) {
 				rows.push(
 					row(`${theme.fg("success", "✓")} ${theme.fg("text", "Automated review completed with no findings")}`),
@@ -178,25 +204,29 @@ export function renderPrEventCard(
 
 			for (const event of details.events) {
 				rows.push(row(`${theme.fg(HOUSE_COLOR, "•")} ${theme.fg("text", describeEvent(event, details.prState))}`));
-				if (event.detail || event.apiUrl || event.time) hasExpandableMeta = true;
-				if (expanded) {
+				if (isExpanded) {
 					if (event.detail?.kind === "comment") {
 						const firstLines = event.detail.body.split(/\r?\n/).filter((l) => l.trim()).slice(0, 4);
 						for (const line of firstLines) {
 							rows.push(row(`  ${theme.fg("muted", line.trim())}`));
 						}
 					} else if (event.detail?.kind === "review") {
-						for (const comment of event.detail.comments.slice(0, 5)) {
-							const loc = comment.path ? (comment.line ? `${comment.path}:${comment.line}` : comment.path) : "PR";
-							const rawFirst = comment.body.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
-							const preview = rawFirst
-								.replace(/!\[([^\]]*?)\s*Badge\]\([^)]*\)/gi, "[$1]")
-								.replace(/!\[[^\]]*\]\([^)]*\)/g, "")
-								.replace(/<\/?sub>/gi, "")
-								.replace(/\*\*/g, "")
-								.replace(/\s+/g, " ")
-								.trim();
-							rows.push(row(`  ${theme.fg("muted", `${loc}: ${preview}`)}`));
+						if (event.detail.comments.length > 0) {
+							for (const comment of event.detail.comments.slice(0, 10)) {
+								const loc = comment.path ? (comment.line ? `${comment.path}:${comment.line}` : comment.path) : "PR";
+								const rawFirst = comment.body.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+								const preview = cleanReviewPreviewLine(rawFirst);
+								rows.push(row(`  ${theme.fg("muted", `${loc}: ${preview}`)}`));
+							}
+						} else if (event.detail.body) {
+							const bodyLines = event.detail.body
+								.split(/\r?\n/)
+								.map(cleanReviewPreviewLine)
+								.filter(Boolean)
+								.slice(0, 4);
+							for (const line of bodyLines) {
+								rows.push(row(`  ${theme.fg("muted", line)}`));
+							}
 						}
 					} else if (event.detail?.kind === "check_suite") {
 						for (const run of event.detail.failedRuns.slice(0, 5)) {
@@ -221,10 +251,6 @@ export function renderPrEventCard(
 				rows.push(row(theme.fg("dim", details.stoppedReason)));
 			}
 
-			const bottomStamp =
-				!expanded && hasExpandableMeta && expandHint && inner - visibleWidth(` ${expandHint} `) >= 2
-					? expandHint
-					: undefined;
 			rows.push(
 				fill(
 					labelRuleRow({
@@ -232,9 +258,6 @@ export function renderPrEventCard(
 						paint: paintFrame,
 						cornerL: CORNER_BL,
 						cornerR: CORNER_BR,
-						label: bottomStamp,
-						side: "right",
-						padLabel: true,
 					}),
 				),
 			);
@@ -581,14 +604,27 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			options.deps,
 		);
 
+		const cardExpanded = new WeakMap<object, { expanded: boolean; baseExpanded: boolean }>();
+
 		pi.registerMessageRenderer<PrEventMessageDetails>(CUSTOM_MESSAGE_TYPE, (message, renderOptions, theme) => {
 			const details = message.details;
 			if (!details || !details.pr || !Array.isArray(details.events)) return undefined;
-			const hint =
-				typeof renderOptions.keyHint === "function"
-					? renderOptions.keyHint("app.tools.expand", "to expand")
-					: theme.fg("dim", "Ctrl+O to expand");
-			return renderPrEventCard(details, renderOptions.expanded, theme, hint);
+
+			// Keep per-card click toggles across theme/layout rebuilds, while letting
+			// global Ctrl+O (`renderOptions.expanded` changing) reset the override.
+			const saved = cardExpanded.get(details);
+			let effectiveExpanded = renderOptions.expanded;
+			if (saved) {
+				if (saved.baseExpanded === renderOptions.expanded) {
+					effectiveExpanded = saved.expanded;
+				} else {
+					cardExpanded.delete(details);
+				}
+			}
+
+			return renderPrEventCard(details, effectiveExpanded, theme, (nextExpanded) => {
+				cardExpanded.set(details, { expanded: nextExpanded, baseExpanded: renderOptions.expanded });
+			});
 		});
 
 		pi.on("session_start", async (_event, ctx) => {
