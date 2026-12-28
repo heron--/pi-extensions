@@ -420,6 +420,7 @@ export function parseBotReviewState(
 	let running = false;
 	let completedClean = false;
 	let hasUnresolvedFindings = false;
+	let anyFindings = false;
 
 	for (const comment of comments) {
 		const body = comment.body;
@@ -469,12 +470,17 @@ export function parseBotReviewState(
 
 		if (sawRunning) running = true;
 		if (sawUnresolved) hasUnresolvedFindings = true;
+		if (sawAnyFindings) anyFindings = true;
 		if (sawCompleted && !sawRunning && !sawUnresolved && !sawAnyFindings) {
 			completedClean = true;
 		}
 	}
 
-	return { running, completedClean, hasUnresolvedFindings };
+	return {
+		running,
+		completedClean: completedClean && !running && !hasUnresolvedFindings && !anyFindings,
+		hasUnresolvedFindings,
+	};
 }
 
 /** Whether a pre-fetched comment is purely a bot "review running" placeholder. */
@@ -552,7 +558,9 @@ export function buildPrSnapshot(raw: unknown): PullRequestSnapshot | undefined {
 	const botState = parseBotReviewState(commentList, headRefOid);
 
 	const reviewInProgress = botState.running || hasBotEyes;
-	const botApprovedClean = !reviewInProgress && (botState.completedClean || (!botState.hasUnresolvedFindings && hasBotThumbsUp));
+	const botCommentApprovedClean = !reviewInProgress && !botState.hasUnresolvedFindings && botState.completedClean;
+	const botApprovedClean =
+		!reviewInProgress && !botState.hasUnresolvedFindings && (botCommentApprovedClean || hasBotThumbsUp);
 
 	return {
 		state,
@@ -566,7 +574,7 @@ export function buildPrSnapshot(raw: unknown): PullRequestSnapshot | undefined {
 		unresolvedThreads,
 		reviewInProgress,
 		botApprovedClean,
-		botCommentApprovedClean: botState.completedClean,
+		botCommentApprovedClean,
 		botHasUnresolvedFindings: botState.hasUnresolvedFindings,
 	};
 }

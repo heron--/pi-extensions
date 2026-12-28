@@ -411,6 +411,14 @@ test("bot review state, GraphQL snapshot parsing, and compact footer badges cove
 		completedClean: false,
 		hasUnresolvedFindings: false,
 	});
+	// Unresolved findings in another summary comment veto clean approval on the same head.
+	const unresolvedBody =
+		'<!-- codex-review-state:v1 {"code_review":{"commit_sha":"abc1234","has_any_findings":true,"has_unresolved_findings":true,"status":"completed"}} -->';
+	assert.deepEqual(parseBotReviewState([{ body: cleanBody }, { body: unresolvedBody }], "abc1234567"), {
+		running: false,
+		completedClean: false,
+		hasUnresolvedFindings: true,
+	});
 
 	const baseNode = {
 		state: "OPEN",
