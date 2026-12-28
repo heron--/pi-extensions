@@ -34,7 +34,14 @@ test("an omitted region inherits its default; a given one replaces it", () => {
 	const { layout } = parseLayout({ topLeft: ["context", "model"] });
 	assert.deepEqual(ids(layout.topLeft), ["context", "model"]);
 	assert.deepEqual(ids(layout.topRight), ["session-name"]);
-	assert.deepEqual(ids(layout.bottomRight), ["branch", "pull-request", "tokens", "status:background-tasks", "status:write-lock"]);
+	assert.deepEqual(ids(layout.bottomRight), [
+		"branch",
+		"pull-request",
+		"tokens",
+		"status:background-tasks",
+		"status:pr-watch",
+		"status:write-lock",
+	]);
 });
 
 test("[] empties a region", () => {
