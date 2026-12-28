@@ -1032,7 +1032,8 @@ export class PrWatchManager {
 		]);
 		if (watch.cancelled || this.generation !== gen) return;
 
-		if (prState && watch.reviewCycle === cycle) {
+		const sameCycle = watch.reviewCycle === cycle;
+		if (prState && sameCycle) {
 			watch.snapshot = prState;
 			this.callbacks.onChange?.();
 		}
@@ -1053,7 +1054,7 @@ export class PrWatchManager {
 		}
 
 		const wakeBatch: PullRequestEvent[] = [];
-		let sawReviewRunning = Boolean(prState?.reviewInProgress);
+		let sawReviewRunning = Boolean(sameCycle && prState?.reviewInProgress);
 		let expectReviewSoon = false;
 
 		for (let i = 0; i < rawBatch.length; i++) {
@@ -1061,7 +1062,7 @@ export class PrWatchManager {
 
 			if (event.type === EVENT_COMMENT_CREATED) {
 				if (isReviewRunningPlaceholder(event.detail)) {
-					sawReviewRunning = true;
+					if (sameCycle) sawReviewRunning = true;
 					this.callbacks.onQuietEvent?.(watch.pr, event, "automated review running");
 					continue;
 				}
@@ -1074,25 +1075,25 @@ export class PrWatchManager {
 				if (this.isConfirmedSelfAuthor(watch, author) && this.consumeAgentAction("review", watch.pr.number)) {
 					continue;
 				}
-				// Only an automated reviewer's submission for the current head concludes
-				// the bot-review monitor; unrelated human reviews or late reviews of an
-				// earlier commit must not suppress a clean sign-off for the current head.
+				// Only an automated reviewer's submission for the active review cycle's head
+				// concludes the bot-review monitor; unrelated human reviews or flushes from a
+				// superseded review cycle must not stop the new head's monitor.
 				if (isBotAuthor(author)) {
 					const reviewedCommit = event.detail?.kind === "review" ? event.detail.commitId : undefined;
-					const currentHead = prState?.headRefOid;
-					const targetCommit = reviewedCommit ?? currentHead ?? "__head__";
-					watch.reviewSubmittedHeads.add(targetCommit);
-					if (!currentHead || !reviewedCommit || reviewedCommit === currentHead) {
+					const currentHead = sameCycle ? prState?.headRefOid : watch.snapshot?.headRefOid;
+					const targetCommit = reviewedCommit ?? (sameCycle ? prState?.headRefOid : undefined);
+					if (targetCommit) watch.reviewSubmittedHeads.add(targetCommit);
+					if (sameCycle && (!currentHead || !reviewedCommit || reviewedCommit === currentHead)) {
 						watch.reviewMonitorSawRunning = false;
 						this.stopReviewMonitor(watch);
 					}
 				}
 			} else if (event.type === EVENT_STATE_CHANGED) {
 				if (!isClosedOrMerged && this.consumeAgentAction("state", watch.pr.number)) {
-					if (prState && !prState.draft) expectReviewSoon = true;
+					if (sameCycle && prState && !prState.draft) expectReviewSoon = true;
 					continue;
 				}
-				if (!isClosedOrMerged && prState && !prState.draft) {
+				if (!isClosedOrMerged && sameCycle && prState && !prState.draft) {
 					expectReviewSoon = true;
 				}
 			}
@@ -1100,7 +1101,7 @@ export class PrWatchManager {
 			wakeBatch.push(event);
 		}
 
-		if (!isClosedOrMerged) {
+		if (!isClosedOrMerged && sameCycle) {
 			if (sawReviewRunning) {
 				this.armReviewMonitor(watch, { sawRunning: true });
 			} else if (expectReviewSoon) {
