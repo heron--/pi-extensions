@@ -106,7 +106,7 @@ export interface BotReviewState {
 
 const GITHUB_PR_URL_EXACT = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/[^?#\s]*)?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i;
 const GITHUB_PR_URL_GLOBAL = /https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/[^?#\s"'`<>)]*)?/gi;
-const PR_READY_LINE = /Pull request\s+([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)\s+is marked as/i;
+const PR_READY_LINE_GLOBAL = /Pull request\s+([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)\s+is marked as/gi;
 
 export function makePullRequestRef(owner: string, repo: string, number: number): PullRequestRef {
 	return {
@@ -145,41 +145,57 @@ export function extractPullRequestUrls(text: string): PullRequestRef[] {
 	return found;
 }
 
+function uniquePrs(refs: PullRequestRef[]): PullRequestRef[] {
+	const seen = new Set<string>();
+	return refs.filter((ref) => {
+		const key = ref.url.toLowerCase();
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
+}
+
 /**
- * Pick the PR opened or marked ready from `gh` output (and command args as a
- * fallback for `gh pr ready <url>`).
+ * Pick every PR a command opened or marked ready from its `gh` output (and
+ * command args as a fallback for `gh pr ready <url>`), in output order.
  *
- * `gh pr create` prints the newly created PR URL on its own line at the end of
- * stdout; preferring the last standalone URL line avoids picking unrelated PR
- * links echoed earlier by hooks or templates.
+ * `gh pr ready` names each PR in a "Pull request OWNER/REPO#N is marked as"
+ * line. `gh pr create` prints each new PR's URL on its own line, so a command
+ * yields its last standalone URL line per `gh pr create` invocation; earlier
+ * standalone or inline links (hooks, templates) are not PRs it opened.
  */
-export function extractPrFromCommandResult(
+export function extractPrsFromCommandResult(
 	kind: "create" | "ready",
 	outputText: string,
 	commandText = "",
-): PullRequestRef | null {
-	const lines = outputText.split(/\r?\n/);
-	for (let i = lines.length - 1; i >= 0; i--) {
-		const ref = parsePullRequestUrl(lines[i]);
-		if (ref) return ref;
+): PullRequestRef[] {
+	if (kind === "ready") {
+		const marked: PullRequestRef[] = [];
+		for (const match of outputText.matchAll(PR_READY_LINE_GLOBAL)) {
+			const number = Number.parseInt(match[3], 10);
+			if (Number.isInteger(number) && number > 0) marked.push(makePullRequestRef(match[1], match[2], number));
+		}
+		if (marked.length > 0) return uniquePrs(marked);
 	}
+
+	const limit = kind === "create" ? Math.max(1, countPrCreateInvocations(commandText)) : 1;
+	const standalone = uniquePrs(
+		outputText.split(/\r?\n/).flatMap((line) => {
+			const ref = parsePullRequestUrl(line);
+			return ref ? [ref] : [];
+		}),
+	);
+	if (standalone.length > 0) return standalone.slice(-limit);
 
 	const urls = extractPullRequestUrls(outputText);
-	if (urls.length > 0) return urls[urls.length - 1];
+	if (urls.length > 0) return urls.slice(-limit);
 
 	if (kind === "ready") {
-		const readyMatch = outputText.match(PR_READY_LINE);
-		if (readyMatch) {
-			const number = Number.parseInt(readyMatch[3], 10);
-			if (Number.isInteger(number) && number > 0) {
-				return makePullRequestRef(readyMatch[1], readyMatch[2], number);
-			}
-		}
 		const argUrls = extractPullRequestUrls(commandText);
-		if (argUrls.length > 0) return argUrls[argUrls.length - 1];
+		if (argUrls.length > 0) return argUrls.slice(-1);
 	}
 
-	return null;
+	return [];
 }
 
 /**
@@ -281,6 +297,13 @@ const PR_CREATE_RE = new RegExp(`${PR_COMMAND_PREFIX}create\\b`);
 const PR_READY_RE = new RegExp(`${PR_COMMAND_PREFIX}ready\\b`);
 const BRANCH_OR_PR_CHANGE_RE =
 	/(?:^|[;&|(\n]|\$\()\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)|(?:env|command)\s+)*(?:git\s+(?:checkout|switch)\b|gh\s+pr\s+(?:checkout|close|merge)\b)/;
+
+const PR_CREATE_RE_GLOBAL = new RegExp(`${PR_COMMAND_PREFIX}create\\b`, "g");
+
+/** Count the `gh pr create` invocations in a shell command, ignoring quoted mentions. */
+export function countPrCreateInvocations(command: string): number {
+	return stripShellQuotesAndComments(command).match(PR_CREATE_RE_GLOBAL)?.length ?? 0;
+}
 
 /** Identify whether a shell command invokes `gh pr create` or `gh pr ready`. */
 export function detectPrCommand(command: string): "create" | "ready" | null {

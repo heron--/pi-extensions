@@ -25,7 +25,7 @@ import {
 	detectBranchOrPrChangeCommand,
 	detectPrActionCommands,
 	detectPrCommand,
-	extractPrFromCommandResult,
+	extractPrsFromCommandResult,
 	formatAutoSubscribeNote,
 	formatCleanReviewMessage,
 	formatEventBatchMessage,
@@ -351,12 +351,12 @@ export function extractWatchesFromBranch(
 			if (!command) continue;
 			const kind = detectPrCommand(command);
 			if (!kind) continue;
-			const pr = extractPrFromCommandResult(kind, extractTextContent(message.content), command);
-			if (!pr) continue;
-			if (config.autoWatch && matchesAutoWatchScope(pr, cwd, config)) {
-				discovered.set(pr.url.toLowerCase(), pr);
-			} else {
-				discoveredFallback.set(pr.url.toLowerCase(), pr);
+			for (const pr of extractPrsFromCommandResult(kind, extractTextContent(message.content), command)) {
+				if (config.autoWatch && matchesAutoWatchScope(pr, cwd, config)) {
+					discovered.set(pr.url.toLowerCase(), pr);
+				} else {
+					discoveredFallback.set(pr.url.toLowerCase(), pr);
+				}
 			}
 		}
 	}
@@ -538,9 +538,6 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 							deliverAs: "followUp",
 						},
 					);
-					if (meta.stoppedReason) {
-						notify(`${pr.short}: ${meta.stoppedReason}`, "info");
-					}
 				},
 				onReviewCompletedClean(pr, snapshot) {
 					const content = formatCleanReviewMessage(pr, snapshot);
@@ -550,7 +547,6 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 						prState: snapshot,
 						cleanReview: true,
 					};
-					notify(`${pr.short}: automated review completed with no findings.`, "info");
 					pi.sendMessage(
 						{
 							customType: CUSTOM_MESSAGE_TYPE,
@@ -699,30 +695,31 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			if (!kind) return undefined;
 
 			const outputText = extractTextContent(event.content);
-			const pr = extractPrFromCommandResult(kind, outputText, command);
-			if (!pr) return undefined;
-
-			if (!config.autoWatch || !matchesAutoWatchScope(pr, ctx.cwd, config)) {
+			const notes: string[] = [];
+			for (const pr of extractPrsFromCommandResult(kind, outputText, command)) {
 				const key = pr.url.toLowerCase();
-				if (!manager.isWatching(pr.url) && !fallbackPrs.has(key)) {
-					fallbackPrs.set(key, pr);
-					updateStatus(ctx);
-					persistState();
+				if (!config.autoWatch || !matchesAutoWatchScope(pr, ctx.cwd, config)) {
+					if (!manager.isWatching(pr.url) && !fallbackPrs.has(key)) {
+						fallbackPrs.set(key, pr);
+						updateStatus(ctx);
+						persistState();
+					}
+					continue;
 				}
-				return undefined;
+
+				fallbackPrs.delete(key);
+				if (manager.watch(pr, config) !== "started") continue;
+
+				autoSubscribed.add(key);
+				persistState();
+				notify(`Watching ${pr.short} for GitHub PR events`, "info", ctx);
+				notes.push(formatAutoSubscribeNote(pr, config.events));
 			}
+			if (notes.length === 0) return undefined;
 
-			fallbackPrs.delete(pr.url.toLowerCase());
-			const started = manager.watch(pr, config);
-			if (started !== "started") return undefined;
-
-			autoSubscribed.add(pr.url.toLowerCase());
-			persistState();
-			notify(`Watching ${pr.short} for GitHub PR events`, "info", ctx);
-			const note = formatAutoSubscribeNote(pr, config.events);
 			const nextContent = [
 				...event.content,
-				{ type: "text" as const, text: `\n${note}` },
+				...notes.map((note) => ({ type: "text" as const, text: `\n${note}` })),
 			];
 			return event.structuredContent !== undefined
 				? { content: nextContent, structuredContent: event.structuredContent }
