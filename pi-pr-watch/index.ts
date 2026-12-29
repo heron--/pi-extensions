@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	CORNER_BL,
 	CORNER_BR,
@@ -41,8 +41,6 @@ import { PrWatchManager, type WatchedPrInfo, type WatcherDeps } from "./watcher.
 export const STATUS_ID = "pr-watch";
 export const CUSTOM_MESSAGE_TYPE = "pr-watch-event";
 export const STATE_ENTRY_TYPE = "pr-watch-state";
-/** Transcript-only notices: rendered in the chat, never sent to the model. */
-export const NOTICE_ENTRY_TYPE = "pr-watch-notice";
 
 interface PrWatchSessionState {
 	urls: string[];
@@ -55,17 +53,6 @@ const MIN_BOX_WIDTH = 20;
 const PAD_X = 1;
 const HOUSE_COLOR = "mdLink" as const;
 const HOUSE_BG = "userMessageBg" as const;
-
-export type PrNoticeLevel = "info" | "warning" | "error";
-
-export interface PrNoticeDetails {
-	message: string;
-	level: PrNoticeLevel;
-	/** The pull request the notice is about; the card title links to it. */
-	pr?: PullRequestRef;
-	/** Secondary text, such as the error `gh` reported, shown dimmed. */
-	detail?: string;
-}
 
 export interface PrEventMessageDetails {
 	pr: PullRequestRef;
@@ -143,64 +130,6 @@ function cleanReviewPreviewLine(line: string): string {
 		.trim();
 }
 
-/** Bold clickable `<icon> PR #N · owner/repo` card title, or `<icon> PR watch` without a PR. */
-function cardTitle(pr: PullRequestRef | undefined, theme: Theme, inner: number): string {
-	const glyph = icon(...ICON_WATCH);
-	if (!pr) return theme.bold(theme.fg(HOUSE_COLOR, `${glyph} PR watch`));
-	const prTitle = formatPrLink(pr, theme.bold(theme.fg(HOUSE_COLOR, `${glyph} PR #${pr.number}`)));
-	const repoSuffix = theme.fg("muted", `· ${pr.owner}/${pr.repo}`);
-	const titleBudget = Math.max(1, inner - 2);
-	const rawTitle = `${prTitle} ${repoSuffix}`;
-	return visibleWidth(rawTitle) > titleBudget ? `${truncateToWidth(rawTitle, titleBudget, "…")}${LINK_CLOSE}` : rawTitle;
-}
-
-const NOTICE_COLORS: Record<PrNoticeLevel, "text" | "warning" | "error"> = {
-	info: "text",
-	warning: "warning",
-	error: "error",
-};
-
-/** Render one transcript notice in the same house box as PR event cards, wrapping long text. */
-export function renderPrNoticeCard(details: PrNoticeDetails, theme: Theme): Component {
-	return {
-		invalidate() {},
-		render(width: number): string[] {
-			const color = NOTICE_COLORS[details.level] ?? "text";
-			if (width < MIN_BOX_WIDTH) {
-				const prefix = details.pr ? `${icon(...ICON_WATCH)} #${details.pr.number}: ` : `${icon(...ICON_WATCH)} `;
-				return [truncateToWidth(theme.fg(color, `${prefix}${details.message}`), Math.max(1, width), "…")];
-			}
-
-			const paintFrame = (text: string) => theme.fg(HOUSE_COLOR, text);
-			const bgAnsi = theme.getBgAnsi(HOUSE_BG);
-			const fill = (row: string) => groundRow(row, bgAnsi);
-			const inner = width - 2;
-			const padTo = Math.max(1, inner - PAD_X * 2);
-			const row = (line: string) => railRow({ line, paint: paintFrame, padX: PAD_X, padTo, bg: fill });
-
-			const rows: string[] = [
-				fill(
-					labelRuleRow({
-						width,
-						paint: paintFrame,
-						cornerL: CORNER_TL,
-						cornerR: CORNER_TR,
-						label: cardTitle(details.pr, theme, inner),
-						side: "left",
-						padLabel: true,
-					}),
-				),
-			];
-			for (const line of wrapTextWithAnsi(theme.fg(color, details.message), padTo)) rows.push(row(line));
-			if (details.detail) {
-				for (const line of wrapTextWithAnsi(theme.fg("dim", details.detail), padTo)) rows.push(row(line));
-			}
-			rows.push(fill(labelRuleRow({ width, paint: paintFrame, cornerL: CORNER_BL, cornerR: CORNER_BR })));
-			return rows;
-		},
-	};
-}
-
 /**
  * Render one PR event notification card in the shared house box style:
  * `mdLink` blue rules, rails, and bold clickable title on `userMessageBg`.
@@ -242,7 +171,17 @@ export function renderPrEventCard(
 			const padTo = Math.max(1, inner - PAD_X * 2);
 			const row = (line: string) => railRow({ line, paint: paintFrame, padX: PAD_X, padTo, bg: fill });
 
-			const title = cardTitle(details.pr, theme, inner);
+			const prTitle = formatPrLink(
+				details.pr,
+				theme.bold(theme.fg(HOUSE_COLOR, `${icon(...ICON_WATCH)} PR #${details.pr.number}`)),
+			);
+			const repoSuffix = theme.fg("muted", `· ${details.pr.owner}/${details.pr.repo}`);
+			const titleBudget = Math.max(1, inner - 2);
+			const rawTitle = `${prTitle} ${repoSuffix}`;
+			const title =
+				visibleWidth(rawTitle) > titleBudget
+					? `${truncateToWidth(rawTitle, titleBudget, "…")}${LINK_CLOSE}`
+					: rawTitle;
 			const rows: string[] = [
 				fill(
 					labelRuleRow({
@@ -496,28 +435,8 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			pi.appendEntry<PrWatchSessionState>(STATE_ENTRY_TYPE, state);
 		}
 
-		/** Post a transcript notice the model never sees. */
-		function notify(
-			message: string,
-			level: PrNoticeLevel = "info",
-			ctx: ExtensionContext | null = latestCtx,
-			extra: { pr?: PullRequestRef; detail?: string } = {},
-		): void {
-			if (!ctx?.hasUI) return;
-			const details: PrNoticeDetails = { message, level };
-			if (extra.pr) details.pr = extra.pr;
-			if (extra.detail) details.detail = extra.detail;
-			pi.appendEntry<PrNoticeDetails>(NOTICE_ENTRY_TYPE, details);
-		}
-
-		function notifyPr(
-			pr: PullRequestRef,
-			message: string,
-			level: PrNoticeLevel = "info",
-			ctx: ExtensionContext | null = latestCtx,
-			detail?: string,
-		): void {
-			notify(message, level, ctx, { pr, detail });
+		function notify(message: string, type: "info" | "warning" | "error" = "info", ctx: ExtensionContext | null = latestCtx): void {
+			if (ctx?.hasUI) ctx.ui.notify(message, type);
 		}
 
 		function reloadConfig(ctx: ExtensionContext): void {
@@ -642,12 +561,12 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 					);
 				},
 				onQuietEvent(pr, event, note) {
-					notifyPr(pr, note ?? describeEvent(event));
+					notify(`${pr.short}: ${note ?? describeEvent(event)}`, "info");
 				},
 				onTimeout(pr, timeout) {
 					autoSubscribed.delete(pr.url.toLowerCase());
 					persistState();
-					notifyPr(pr, `Stopped watching after timeout (${timeout}). Use /watch-pr to resume.`);
+					notify(`Stopped watching ${pr.short} after timeout (${timeout}). Use /watch-pr to resume.`, "info");
 				},
 				onError(pr, message, meta) {
 					const key = pr.url.toLowerCase();
@@ -656,9 +575,9 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 					updateStatus();
 					persistState();
 					if (meta.noAccess) {
-						notifyPr(pr, `GitHub Event Streams unavailable — showing #${pr.number} link only.`, "info", latestCtx, message);
+						notify(`GitHub Event Streams unavailable for ${pr.short} — showing #${pr.number} link only.`, "info");
 					} else {
-						notifyPr(pr, "PR watch stopped.", "warning", latestCtx, message);
+						notify(`PR watch stopped for ${pr.short}: ${message}`, "warning");
 					}
 					pi.sendMessage(
 						{
@@ -675,7 +594,7 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				onEnded(pr) {
 					autoSubscribed.delete(pr.url.toLowerCase());
 					persistState();
-					notifyPr(pr, "PR event stream ended.");
+					notify(`PR event stream ended for ${pr.short}.`, "info");
 				},
 			},
 			options.deps,
@@ -702,12 +621,6 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 			return renderPrEventCard(details, effectiveExpanded, theme, (nextExpanded) => {
 				cardExpanded.set(details, { expanded: nextExpanded, baseExpanded: renderOptions.expanded });
 			});
-		});
-
-		pi.registerEntryRenderer<PrNoticeDetails>(NOTICE_ENTRY_TYPE, (entry, _renderOptions, theme) => {
-			const details = entry.data;
-			if (!details || typeof details.message !== "string") return undefined;
-			return renderPrNoticeCard(details, theme);
 		});
 
 		pi.on("session_start", async (_event, ctx) => {
@@ -799,7 +712,7 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 
 				autoSubscribed.add(key);
 				persistState();
-				notifyPr(pr, "Watching for GitHub PR events.", "info", ctx);
+				notify(`Watching ${pr.short} for GitHub PR events`, "info", ctx);
 				notes.push(formatAutoSubscribeNote(pr, config.events));
 			}
 			if (notes.length === 0) return undefined;
@@ -860,10 +773,10 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				fallbackPrs.delete(pr.url.toLowerCase());
 				const result = manager.watch(pr, config);
 				if (result === "already-watching") {
-					notifyPr(pr, "Already watching.", "info", ctx);
+					notify(`Already watching ${pr.short}.`, "info", ctx);
 				} else {
 					persistState();
-					notifyPr(pr, "Watching for GitHub PR events.", "info", ctx);
+					notify(`Watching ${pr.short} for GitHub PR events.`, "info", ctx);
 				}
 			},
 		});
@@ -913,7 +826,7 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 						if (stopped) {
 							autoSubscribed.delete(stopped.url.toLowerCase());
 							persistState();
-							notifyPr(stopped, "Stopped watching.", "info", ctx);
+							notify(`Stopped watching ${stopped.short}.`, "info", ctx);
 						}
 						return;
 					}
@@ -935,7 +848,7 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 					fallbackPrs.delete(stopped.url.toLowerCase());
 					updateStatus(ctx);
 					persistState();
-					notifyPr(stopped, "Stopped watching.", "info", ctx);
+					notify(`Stopped watching ${stopped.short}.`, "info", ctx);
 				} else {
 					const names = active.map((entry) => entry.pr.short).join(", ");
 					notify(`No unique active watch matched "${trimmed}". Active: ${names}`, "warning", ctx);

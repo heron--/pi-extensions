@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { refreshIcons } from "../lib/icons.ts";
 import { testTheme } from "../lib/test-theme.mjs";
 import {
@@ -44,7 +44,6 @@ import {
 } from "./events.ts";
 import {
 	CUSTOM_MESSAGE_TYPE,
-	NOTICE_ENTRY_TYPE,
 	STATE_ENTRY_TYPE,
 	STATUS_ID,
 	createPrWatchExtension,
@@ -114,10 +113,9 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, br
 	const handlers = new Map();
 	const commands = new Map();
 	const renderers = new Map();
-	const entryRenderers = new Map();
 	const sentMessages = [];
 	const statuses = new Map();
-	const toasts = [];
+	const notifications = [];
 	const branchEntries = [...branch];
 
 	const pi = {
@@ -126,7 +124,6 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, br
 		registerMessageRenderer: (customType, renderer) => renderers.set(customType, renderer),
 		sendMessage: (message, options) => sentMessages.push({ message, options }),
 		appendEntry: (customType, data) => branchEntries.push({ type: "custom", customType, data }),
-		registerEntryRenderer: (customType, renderer) => entryRenderers.set(customType, renderer),
 	};
 
 	const ctx = {
@@ -135,7 +132,7 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, br
 		ui: {
 			theme: { fg: (color, text) => `<${color}>${text}` },
 			setStatus: (key, text) => statuses.set(key, text),
-			notify: (message, type) => toasts.push({ message, type }),
+			notify: (message, type) => notifications.push({ message, type }),
 		},
 		sessionManager: {
 			getBranch: () => branchEntries,
@@ -154,22 +151,13 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, br
 		stateRequests,
 		sentMessages,
 		statuses,
-		toasts,
-		get notifications() {
-			return branchEntries
-				.filter((entry) => entry.type === "custom" && entry.customType === NOTICE_ENTRY_TYPE)
-				.map((entry) => ({ message: entry.data.message, type: entry.data.level, pr: entry.data.pr, detail: entry.data.detail }));
-		},
+		notifications,
 		branchEntries,
 		commands,
 		renderers,
-		entryRenderers,
 		emit: (event, payload = {}) => handlers.get(event)?.(payload, ctx),
 		command: (name, args = "") => commands.get(name).handler(args, ctx),
-		cleanup: () => {
-			rmSync(dir, { recursive: true, force: true });
-			assert.deepEqual(toasts, [], "notices are transcript entries, never toasts");
-		},
+		cleanup: () => rmSync(dir, { recursive: true, force: true }),
 	};
 }
 
@@ -671,8 +659,8 @@ test("one bash command that opens two PRs watches both and notes each in the too
 	assert.match(result.content[1].text, /alice\/one\/pull\/79/);
 	assert.match(result.content[2].text, /alice\/two\/pull\/53/);
 	assert.deepEqual(
-		h.notifications.map((notice) => notice.pr?.number),
-		[79, 53],
+		h.notifications.map((notice) => notice.message),
+		["Watching alice/one#79 for GitHub PR events", "Watching alice/two#53 for GitHub PR events"],
 	);
 
 	// The same history restores both watches after a reload.
@@ -735,7 +723,7 @@ test("state.changed keeps watching when open, stops automatically when merged", 
 	assert.match(h.sentMessages[1].message.content, /Pull request merged — stopped watching automatically/);
 	assert.ok(
 		!h.notifications.some((notice) => /merged/i.test(notice.message)),
-		"the event card already reports the merge; no notice repeats it",
+		"the event card already reports the merge; no toast repeats it",
 	);
 	assert.deepEqual(h.spawned[0].child.killed, ["SIGTERM"]);
 	assert.equal(h.statuses.get(STATUS_ID), undefined);
@@ -1429,45 +1417,6 @@ test("in-flight snapshot checks from a previous head are discarded after head.ch
 	assert.equal(h.sentMessages.length, 1);
 	assert.equal(h.sentMessages[0].message.details.prState.headRefOid, "sha-B");
 	await h.emit("session_shutdown");
-});
-
-test("notice cards render in the house box, wrap long text, and fit every width", (t) => {
-	const theme = testTheme();
-	const h = createHarness();
-	t.after(h.cleanup);
-	const render = h.entryRenderers.get(NOTICE_ENTRY_TYPE);
-	assert.ok(render, "notice entry renderer is registered");
-
-	const pr = makePullRequestRef("alice", "very-long-repository-name", 42);
-	const cases = [
-		{ message: "Watching for GitHub PR events.", level: "info", pr },
-		{
-			message: "GitHub Event Streams unavailable — showing #42 link only.",
-			level: "info",
-			pr,
-			detail: "access forbidden: HTTP 403: Event subscriptions are not enabled for this account (https://api.github.com/event-subscriptions)",
-		},
-		{ message: "No unique active watch matched \"nope\". Active: alice/demo#1, alice/demo#2, alice/demo#3", level: "warning" },
-	];
-	for (const details of cases) {
-		const card = render({ type: "custom", customType: NOTICE_ENTRY_TYPE, data: details }, { expanded: false }, theme);
-		for (const width of [14, 20, 40, 80, 120]) {
-			const lines = card.render(width);
-			assert.ok(lines.length >= 1);
-			for (const line of lines) {
-				assert.ok(visibleWidth(line) <= width, `width=${width}: visibleWidth=${visibleWidth(line)} exceeded width`);
-			}
-			if (width >= 40) {
-				assert.ok(lines[0].includes(theme.fg("mdLink", "╭")), "border uses mdLink blue");
-				if (details.pr) assert.ok(lines[0].includes(`\x1b]8;;${details.pr.url}\x07`), "title links to the PR");
-				else assert.match(lines[0], /PR watch/);
-				// Wrapped, not truncated: all of the message and detail text is on the card.
-				const squash = (text) => stripTerminalSequences(text).replace(/[│\s]/g, "");
-				const body = squash(lines.slice(1, -1).join(""));
-				assert.equal(body, squash(`${details.message}${details.detail ?? ""}`), `width=${width}: notice text was cut`);
-			}
-		}
-	}
 });
 
 test("PR event card fits every terminal width without overflowing", () => {
