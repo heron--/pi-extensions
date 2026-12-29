@@ -10,8 +10,9 @@
 
 import { execFile, spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
+import { readFile } from "node:fs/promises";
 import type { Readable } from "node:stream";
-import { findMainRepoRoot, resolveGhUser, type PrWatchConfig } from "./config.ts";
+import { findMainRepoRoot, resolveGhUser, resolveListenTokenFile, type PrWatchConfig } from "./config.ts";
 import {
 	EVENT_CHECK_SUITE_STATUS_CHANGED,
 	EVENT_COMMENT_CREATED,
@@ -76,6 +77,8 @@ export interface ListenerProcess extends EventEmitter {
 
 export type SpawnListener = (args: string[], env: NodeJS.ProcessEnv) => ListenerProcess;
 export type ResolveToken = (ghUser: string) => Promise<string>;
+/** Read a listen token file; resolves undefined when the file is missing or empty. */
+export type ReadListenToken = (path: string) => Promise<string | undefined>;
 export type FetchPrState = (apiUrl: string, env: NodeJS.ProcessEnv) => Promise<PullRequestStateSummary | undefined>;
 export type FetchPrSnapshot = (pr: PullRequestRef, env: NodeJS.ProcessEnv) => Promise<PullRequestSnapshot | undefined>;
 export type FetchEventDetail = (event: PullRequestEvent, env: NodeJS.ProcessEnv) => Promise<EventDetail | undefined>;
@@ -84,6 +87,7 @@ export type LookupPrUrl = (cwd: string, selector: string | undefined, env: NodeJ
 export interface WatcherDeps {
 	spawnListener?: SpawnListener;
 	resolveToken?: ResolveToken;
+	readListenToken?: ReadListenToken;
 	fetchPrState?: FetchPrState;
 	fetchPrSnapshot?: FetchPrSnapshot;
 	fetchEventDetail?: FetchEventDetail;
@@ -136,6 +140,8 @@ interface ActiveWatch {
 	key: string;
 	pr: PullRequestRef;
 	ghUser?: string;
+	/** File holding the token `gh event listen` uses in place of `ghUser`'s token. */
+	listenTokenFile?: string;
 	events: string[];
 	timeout: string;
 	debounceMs: number;
@@ -213,6 +219,15 @@ function defaultResolveToken(ghUser: string): Promise<string> {
 			},
 		);
 	});
+}
+
+async function defaultReadListenToken(path: string): Promise<string | undefined> {
+	try {
+		return (await readFile(path, "utf8")).trim() || undefined;
+	} catch (error) {
+		if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+		throw error;
+	}
 }
 
 async function defaultFetchPrState(apiUrl: string, env: NodeJS.ProcessEnv): Promise<PullRequestStateSummary | undefined> {
@@ -409,6 +424,7 @@ export class PrWatchManager {
 	private readonly callbacks: WatcherCallbacks;
 	private readonly spawnListener: SpawnListener;
 	private readonly resolveToken: ResolveToken;
+	private readonly readListenToken: ReadListenToken;
 	private readonly fetchPrState: FetchPrState;
 	private readonly fetchPrSnapshot?: FetchPrSnapshot;
 	private readonly useDefaultSnapshot: boolean;
@@ -422,6 +438,7 @@ export class PrWatchManager {
 		this.callbacks = callbacks;
 		this.spawnListener = deps.spawnListener ?? defaultSpawnListener;
 		this.resolveToken = deps.resolveToken ?? defaultResolveToken;
+		this.readListenToken = deps.readListenToken ?? defaultReadListenToken;
 		this.fetchPrState = deps.fetchPrState ?? defaultFetchPrState;
 		this.fetchPrSnapshot = deps.fetchPrSnapshot;
 		// When a caller overrides fetchPrState without fetchPrSnapshot (e.g. unit tests),
@@ -604,6 +621,7 @@ export class PrWatchManager {
 			key,
 			pr,
 			ghUser,
+			listenTokenFile: resolveListenTokenFile(config, ghUser),
 			events: [...config.events],
 			timeout: config.timeout,
 			debounceMs: config.debounceMs,
@@ -868,10 +886,31 @@ export class PrWatchManager {
 		if (watch.cancelled || this.active.get(watch.key) !== watch) return;
 		watch.env = env;
 
+		// Only the listener switches tokens: event detail and snapshot fetches keep
+		// the account's own token in `watch.env`.
+		let listenEnv = env;
+		if (watch.listenTokenFile) {
+			try {
+				const token = await this.readListenToken(watch.listenTokenFile);
+				if (watch.cancelled || this.active.get(watch.key) !== watch) return;
+				if (token) listenEnv = { ...env, GH_TOKEN: token };
+			} catch (error) {
+				if (watch.cancelled || this.active.get(watch.key) !== watch) return;
+				this.active.delete(watch.key);
+				this.callbacks.onChange?.();
+				const message = error instanceof Error ? error.message : String(error);
+				this.callbacks.onError?.(watch.pr, `Could not read listen token file ${watch.listenTokenFile}: ${message}`, {
+					noAccess: false,
+					attached: false,
+				});
+				return;
+			}
+		}
+
 		const args = buildListenArgs(watch.pr, watch.events, watch.timeout);
 		let child: ListenerProcess;
 		try {
-			child = this.spawnListener(args, env);
+			child = this.spawnListener(args, listenEnv);
 		} catch (error) {
 			this.active.delete(watch.key);
 			this.callbacks.onChange?.();

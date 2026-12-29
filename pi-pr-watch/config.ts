@@ -38,6 +38,12 @@ export interface PrWatchConfig {
 	ghUser?: string;
 	/** Per-owner `gh` account overrides (keys lowercased). */
 	ghUsers: Record<string, string>;
+	/**
+	 * Per-account files holding the token `gh event listen` uses instead of the
+	 * account's `gh auth token` (keys lowercased, paths expanded). Other `gh`
+	 * calls keep the account's own token.
+	 */
+	listenTokenFiles: Record<string, string>;
 	/** CloudEvent types subscribed via `gh event listen --event`. */
 	events: string[];
 	/** Duration passed to `gh event listen --timeout`, or empty string to omit `--timeout`. */
@@ -59,6 +65,7 @@ export function defaultConfig(): PrWatchConfig {
 		paths: [],
 		ghUser: undefined,
 		ghUsers: {},
+		listenTokenFiles: {},
 		events: [...DEFAULT_EVENTS],
 		timeout: DEFAULT_TIMEOUT,
 		wakeOnPassingChecks: DEFAULT_WAKE_ON_PASSING_CHECKS,
@@ -137,6 +144,20 @@ export function parsePrWatchConfig(raw: unknown, home: string = homedir()): { co
 					config.ghUsers[owner.trim().toLowerCase()] = user.trim();
 				} else {
 					problems.push(`"ghUsers.${owner}" must be a non-empty string`);
+				}
+			}
+		}
+	}
+
+	if (raw.listenTokenFiles !== undefined) {
+		if (!isRecord(raw.listenTokenFiles)) {
+			problems.push('"listenTokenFiles" must be an object mapping gh account names to token file paths');
+		} else {
+			for (const [account, path] of Object.entries(raw.listenTokenFiles)) {
+				if (account.trim() && typeof path === "string" && path.trim()) {
+					config.listenTokenFiles[account.trim().toLowerCase()] = resolve(expandHome(path.trim(), home));
+				} else {
+					problems.push(`"listenTokenFiles.${account}" must be a non-empty string`);
 				}
 			}
 		}
@@ -225,6 +246,14 @@ export function resolveGhUser(config: Pick<PrWatchConfig, "ghUser" | "ghUsers">,
 		if (mapped) return mapped;
 	}
 	return config.ghUser;
+}
+
+/** The token file `gh event listen` uses for `ghUser`, if one is configured. */
+export function resolveListenTokenFile(
+	config: Pick<PrWatchConfig, "listenTokenFiles">,
+	ghUser: string | undefined,
+): string | undefined {
+	return ghUser ? config.listenTokenFiles[ghUser.toLowerCase()] : undefined;
 }
 
 function canonicalPath(target: string): string {
