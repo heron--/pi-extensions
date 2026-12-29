@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { refreshIcons } from "../lib/icons.ts";
 import { testTheme } from "../lib/test-theme.mjs";
 import {
@@ -31,7 +31,8 @@ import {
 	detectPrActionCommands,
 	detectPrCommand,
 	extractActionPrNumber,
-	extractPrFromCommandResult,
+	countPrCreateInvocations,
+	extractPrsFromCommandResult,
 	formatEventBatchMessage,
 	formatPrStateBadge,
 	isReviewRunningPlaceholder,
@@ -43,6 +44,7 @@ import {
 } from "./events.ts";
 import {
 	CUSTOM_MESSAGE_TYPE,
+	NOTICE_ENTRY_TYPE,
 	STATE_ENTRY_TYPE,
 	STATUS_ID,
 	createPrWatchExtension,
@@ -112,9 +114,10 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, br
 	const handlers = new Map();
 	const commands = new Map();
 	const renderers = new Map();
+	const entryRenderers = new Map();
 	const sentMessages = [];
 	const statuses = new Map();
-	const notifications = [];
+	const toasts = [];
 	const branchEntries = [...branch];
 
 	const pi = {
@@ -123,6 +126,7 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, br
 		registerMessageRenderer: (customType, renderer) => renderers.set(customType, renderer),
 		sendMessage: (message, options) => sentMessages.push({ message, options }),
 		appendEntry: (customType, data) => branchEntries.push({ type: "custom", customType, data }),
+		registerEntryRenderer: (customType, renderer) => entryRenderers.set(customType, renderer),
 	};
 
 	const ctx = {
@@ -131,7 +135,7 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, br
 		ui: {
 			theme: { fg: (color, text) => `<${color}>${text}` },
 			setStatus: (key, text) => statuses.set(key, text),
-			notify: (message, type) => notifications.push({ message, type }),
+			notify: (message, type) => toasts.push({ message, type }),
 		},
 		sessionManager: {
 			getBranch: () => branchEntries,
@@ -150,13 +154,22 @@ function createHarness({ config = {}, cwd = "/work/personal/demo", deps = {}, br
 		stateRequests,
 		sentMessages,
 		statuses,
-		notifications,
+		toasts,
+		get notifications() {
+			return branchEntries
+				.filter((entry) => entry.type === "custom" && entry.customType === NOTICE_ENTRY_TYPE)
+				.map((entry) => ({ message: entry.data.message, type: entry.data.level, pr: entry.data.pr, detail: entry.data.detail }));
+		},
 		branchEntries,
 		commands,
 		renderers,
+		entryRenderers,
 		emit: (event, payload = {}) => handlers.get(event)?.(payload, ctx),
 		command: (name, args = "") => commands.get(name).handler(args, ctx),
-		cleanup: () => rmSync(dir, { recursive: true, force: true }),
+		cleanup: () => {
+			rmSync(dir, { recursive: true, force: true });
+			assert.deepEqual(toasts, [], "notices are transcript entries, never toasts");
+		},
 	};
 }
 
@@ -267,10 +280,51 @@ test("PR URL parsing and extraction pick the newly created PR and reject non-git
 		"",
 		"https://github.com/alice/demo/pull/42",
 	].join("\n");
-	assert.deepEqual(extractPrFromCommandResult("create", outputWithHookLink), makePullRequestRef("alice", "demo", 42));
+	assert.deepEqual(extractPrsFromCommandResult("create", outputWithHookLink, "gh pr create --fill"), [
+		makePullRequestRef("alice", "demo", 42),
+	]);
 
 	const readyOutput = '✓ Pull request alice/demo#77 is marked as "ready for review"\n';
-	assert.deepEqual(extractPrFromCommandResult("ready", readyOutput), makePullRequestRef("alice", "demo", 77));
+	assert.deepEqual(extractPrsFromCommandResult("ready", readyOutput, "gh pr ready 77"), [makePullRequestRef("alice", "demo", 77)]);
+	assert.deepEqual(extractPrsFromCommandResult("ready", "", "gh pr ready https://github.com/alice/demo/pull/78"), [
+		makePullRequestRef("alice", "demo", 78),
+	]);
+	assert.deepEqual(extractPrsFromCommandResult("create", "no url here", "gh pr create --fill"), []);
+});
+
+test("one command that opens or readies several PRs yields each of them", () => {
+	const twoCreates = [
+		'EXT_URL=$(gh pr create --draft --title "One" --body "$(cat <<EOF',
+		"Mentions gh pr create in a body",
+		"EOF",
+		')"); echo "$EXT_URL"',
+		'cd ../other && gh pr create --draft --title "Two" --body "Body"',
+	].join("\n");
+	assert.equal(countPrCreateInvocations(twoCreates), 2);
+	assert.equal(countPrCreateInvocations("git commit -m 'gh pr create later'"), 0);
+
+	const output = [
+		"https://github.com/alice/hooked/pull/5",
+		"hint: if you need to wait for this pull request to be reviewed, use this instead of polling:",
+		"    gh event listen --resource https://github.com/alice/one/pull/79 --event x",
+		"https://github.com/alice/one/pull/79",
+		"https://github.com/alice/two/pull/53",
+	].join("\n");
+	assert.deepEqual(extractPrsFromCommandResult("create", output, twoCreates), [
+		makePullRequestRef("alice", "one", 79),
+		makePullRequestRef("alice", "two", 53),
+	]);
+	// A single create still ignores an earlier standalone link printed by a hook.
+	assert.deepEqual(extractPrsFromCommandResult("create", output, "gh pr create --fill"), [makePullRequestRef("alice", "two", 53)]);
+
+	const readyBoth = [
+		'✓ Pull request alice/one#79 is marked as "ready for review"',
+		'✓ Pull request alice/two#53 is marked as "ready for review"',
+	].join("\n");
+	assert.deepEqual(extractPrsFromCommandResult("ready", readyBoth, "for p in 79 53; do gh pr ready $p; done"), [
+		makePullRequestRef("alice", "one", 79),
+		makePullRequestRef("alice", "two", 53),
+	]);
 });
 
 test("CloudEvent parsing and check-suite wake filtering work as documented", () => {
@@ -591,6 +645,56 @@ test("auto-subscribes on gh pr create in scope, passes per-owner GH_TOKEN, and i
 	assert.equal(h.statuses.get(STATUS_ID), undefined);
 });
 
+test("one bash command that opens two PRs watches both and notes each in the tool result", async (t) => {
+	const h = createHarness({ config: { owners: ["alice"] } });
+	t.after(h.cleanup);
+
+	await h.emit("session_start");
+	const command = 'A=$(gh pr create --fill); echo "$A"; cd ../two && gh pr create --fill';
+	const output = "https://github.com/alice/one/pull/79\nhttps://github.com/alice/two/pull/53\n";
+	const result = await h.emit("tool_result", {
+		toolName: "bash",
+		isError: false,
+		input: { command },
+		content: [{ type: "text", text: output }],
+	});
+	await flushMicrotasks();
+	assert.equal(h.spawned.length, 2);
+	assert.deepEqual(
+		h.spawned.map((entry) => entry.args),
+		[
+			buildListenArgs(makePullRequestRef("alice", "one", 79), DEFAULT_EVENTS, DEFAULT_TIMEOUT),
+			buildListenArgs(makePullRequestRef("alice", "two", 53), DEFAULT_EVENTS, DEFAULT_TIMEOUT),
+		],
+	);
+	assert.equal(result.content.length, 3);
+	assert.match(result.content[1].text, /alice\/one\/pull\/79/);
+	assert.match(result.content[2].text, /alice\/two\/pull\/53/);
+	assert.deepEqual(
+		h.notifications.map((notice) => notice.pr?.number),
+		[79, 53],
+	);
+
+	// The same history restores both watches after a reload.
+	const history = [
+		{
+			type: "message",
+			message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command } }] },
+		},
+		{
+			type: "message",
+			message: { role: "toolResult", toolCallId: "c1", toolName: "bash", isError: false, content: [{ type: "text", text: output }] },
+		},
+	];
+	const extracted = extractWatchesFromBranch(history, "/elsewhere", { autoWatch: true, owners: ["alice"], paths: [] });
+	assert.deepEqual(
+		extracted.prs.map((pr) => pr.number),
+		[79, 53],
+	);
+
+	await h.emit("session_shutdown");
+});
+
 test("state.changed keeps watching when open, stops automatically when merged", async (t) => {
 	let prState = { state: "open", merged: false, draft: false };
 	const h = createHarness({
@@ -629,6 +733,10 @@ test("state.changed keeps watching when open, stops automatically when merged", 
 	await flushMicrotasks();
 	assert.equal(h.sentMessages.length, 2);
 	assert.match(h.sentMessages[1].message.content, /Pull request merged — stopped watching automatically/);
+	assert.ok(
+		!h.notifications.some((notice) => /merged/i.test(notice.message)),
+		"the event card already reports the merge; no notice repeats it",
+	);
 	assert.deepEqual(h.spawned[0].child.killed, ["SIGTERM"]);
 	assert.equal(h.statuses.get(STATUS_ID), undefined);
 });
@@ -1321,6 +1429,45 @@ test("in-flight snapshot checks from a previous head are discarded after head.ch
 	assert.equal(h.sentMessages.length, 1);
 	assert.equal(h.sentMessages[0].message.details.prState.headRefOid, "sha-B");
 	await h.emit("session_shutdown");
+});
+
+test("notice cards render in the house box, wrap long text, and fit every width", (t) => {
+	const theme = testTheme();
+	const h = createHarness();
+	t.after(h.cleanup);
+	const render = h.entryRenderers.get(NOTICE_ENTRY_TYPE);
+	assert.ok(render, "notice entry renderer is registered");
+
+	const pr = makePullRequestRef("alice", "very-long-repository-name", 42);
+	const cases = [
+		{ message: "Watching for GitHub PR events.", level: "info", pr },
+		{
+			message: "GitHub Event Streams unavailable — showing #42 link only.",
+			level: "info",
+			pr,
+			detail: "access forbidden: HTTP 403: Event subscriptions are not enabled for this account (https://api.github.com/event-subscriptions)",
+		},
+		{ message: "No unique active watch matched \"nope\". Active: alice/demo#1, alice/demo#2, alice/demo#3", level: "warning" },
+	];
+	for (const details of cases) {
+		const card = render({ type: "custom", customType: NOTICE_ENTRY_TYPE, data: details }, { expanded: false }, theme);
+		for (const width of [14, 20, 40, 80, 120]) {
+			const lines = card.render(width);
+			assert.ok(lines.length >= 1);
+			for (const line of lines) {
+				assert.ok(visibleWidth(line) <= width, `width=${width}: visibleWidth=${visibleWidth(line)} exceeded width`);
+			}
+			if (width >= 40) {
+				assert.ok(lines[0].includes(theme.fg("mdLink", "╭")), "border uses mdLink blue");
+				if (details.pr) assert.ok(lines[0].includes(`\x1b]8;;${details.pr.url}\x07`), "title links to the PR");
+				else assert.match(lines[0], /PR watch/);
+				// Wrapped, not truncated: all of the message and detail text is on the card.
+				const squash = (text) => stripTerminalSequences(text).replace(/[│\s]/g, "");
+				const body = squash(lines.slice(1, -1).join(""));
+				assert.equal(body, squash(`${details.message}${details.detail ?? ""}`), `width=${width}: notice text was cut`);
+			}
+		}
+	}
 });
 
 test("PR event card fits every terminal width without overflowing", () => {
