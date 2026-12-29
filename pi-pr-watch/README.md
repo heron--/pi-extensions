@@ -52,7 +52,6 @@ Settings live in `~/.pi/agent/pi-pr-watch/config.json` (or `$PI_CODING_AGENT_DIR
     "com.github.pull_request.merge_conflict.v1",
     "com.github.pull_request.check_suite.status.changed.v1"
   ],
-  "timeout": "4h",
   "wakeOnPassingChecks": false,
   "debounceMs": 1500
 }
@@ -67,7 +66,6 @@ Settings live in `~/.pi/agent/pi-pr-watch/config.json` (or `$PI_CODING_AGENT_DIR
 | `ghUsers` | `{}` | Per-owner `gh` account overrides (`{ "<owner>": "<gh-account>" }`). Takes precedence over `ghUser`. |
 | `listenTokenFiles` | `{}` | Per-account token files (`{ "<gh-account>": "<path>" }`, `~` expanded) used only by `gh event listen`, for accounts whose own `gh` token is not enabled for Event Streams. Other `gh` calls keep the account's token, and a missing or empty file falls back to it. |
 | `events` | reviews, comments, state, head, conflicts, check suites | CloudEvent types passed to `gh event listen --event`. |
-| `timeout` | `"4h"` | Duration passed to `gh event listen --timeout` (`""` disables `--timeout`). |
 | `wakeOnPassingChecks` | `false` | When `false`, passing/neutral/skipped check suites notify quietly without waking the model; failing check suites always wake. |
 | `debounceMs` | `1500` | Window in milliseconds to coalesce bursts of events into one turn. |
 | `reviewCheckIntervalMs` | `30000` | Interval (ms) between bounded PR state checks while a bot review is actively running (`0` disables). |

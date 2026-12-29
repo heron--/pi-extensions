@@ -12,7 +12,6 @@
 	},
 	"settings": [
 		{ "key": "autoWatch", "prompt": "Auto-subscribe when gh pr create opens a PR", "type": "boolean", "default": true },
-		{ "key": "timeout", "prompt": "How long to listen per PR (gh duration, e.g. 4h)", "type": "string", "default": "4h" },
 		{ "key": "wakeOnPassingChecks", "prompt": "Wake the agent on passing check suites", "type": "boolean", "default": false }
 	],
 	"keywords": [
