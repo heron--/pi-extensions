@@ -19,6 +19,7 @@ import {
 	matchesAutoWatchScope,
 	parsePrWatchConfig,
 	resolveGhUser,
+	resolveListenTokenFile,
 } from "./config.ts";
 import {
 	EVENT_CHECK_SUITE_STATUS_CHANGED,
@@ -200,6 +201,25 @@ test("config parsing validates fields, expands home paths, and resolves gh users
 	assert.equal(invalid.problems.length, 4);
 	assert.equal(invalid.config.autoWatch, DEFAULT_AUTO_WATCH);
 	assert.equal(invalid.config.timeout, DEFAULT_TIMEOUT);
+});
+
+test("listenTokenFiles expands paths, matches gh accounts case-insensitively, and rejects bad entries", () => {
+	const { config, problems } = parsePrWatchConfig(
+		{
+			ghUsers: { work: "Alice-Work" },
+			listenTokenFiles: { "Alice-Work": "~/.config/pi-pr-watch/listen-tokens/alice-work" },
+		},
+		"/Users/tester",
+	);
+	assert.deepEqual(problems, []);
+	const file = "/Users/tester/.config/pi-pr-watch/listen-tokens/alice-work";
+	assert.equal(resolveListenTokenFile(config, resolveGhUser(config, "work")), file);
+	assert.equal(resolveListenTokenFile(config, "alice-work"), file);
+	assert.equal(resolveListenTokenFile(config, "someone-else"), undefined);
+	assert.equal(resolveListenTokenFile(config, undefined), undefined);
+
+	assert.equal(parsePrWatchConfig({ listenTokenFiles: ["/tmp/token"] }).problems.length, 1);
+	assert.equal(parsePrWatchConfig({ listenTokenFiles: { alice: "" } }).problems.length, 1);
 });
 
 test("loadPrWatchConfig handles missing files cleanly and reports malformed JSON", (t) => {
@@ -665,6 +685,48 @@ test("timeout exit code 8 and missing event subcommand report clear notification
 	await flushMicrotasks();
 	const pr7 = makePullRequestRef("alice", "demo", 7);
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr6, "#6")} ${formatPrLink(pr7, "#7")}`);
+});
+
+test("a listen token file authenticates only gh event listen and falls back when missing", async (t) => {
+	const tokens = mkdtempSync(join(tmpdir(), "pi-pr-watch-tokens-"));
+	t.after(() => rmSync(tokens, { recursive: true, force: true }));
+	writeFileSync(join(tokens, "alice-work"), "listen-tok\n");
+	mkdirSync(join(tokens, "carol-work"));
+
+	const h = createHarness({
+		config: {
+			ghUsers: { alice: "alice-work", bob: "bob-work", carol: "carol-work" },
+			listenTokenFiles: {
+				"alice-work": join(tokens, "alice-work"),
+				"bob-work": join(tokens, "missing"),
+				"carol-work": join(tokens, "carol-work"),
+			},
+		},
+	});
+	t.after(h.cleanup);
+
+	await h.emit("session_start");
+	await h.command("watch-pr", "https://github.com/alice/demo/pull/1");
+	await flushMicrotasks();
+	assert.equal(h.spawned.length, 1);
+	assert.equal(h.spawned[0].env.GH_TOKEN, "listen-tok");
+	assert.ok(h.stateRequests.length > 0);
+	assert.ok(h.stateRequests.every((request) => request.token === "tok-alice-work"));
+
+	// A configured file that does not exist leaves the account's own token in place.
+	await h.command("watch-pr", "https://github.com/bob/demo/pull/2");
+	await flushMicrotasks();
+	assert.equal(h.spawned.length, 2);
+	assert.equal(h.spawned[1].env.GH_TOKEN, "tok-bob-work");
+
+	// An unreadable file stops the watch with its own error instead of an Event Streams notice.
+	await h.command("watch-pr", "https://github.com/carol/demo/pull/3");
+	await flushMicrotasks();
+	assert.equal(h.spawned.length, 2);
+	assert.equal(h.notifications.at(-1).type, "warning");
+	assert.match(h.notifications.at(-1).message, /Could not read listen token file .*carol-work/);
+
+	await h.emit("session_shutdown");
 });
 
 test("cancelling while resolving GH_TOKEN prevents spawning a stray listener", async (t) => {

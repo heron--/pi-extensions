@@ -42,6 +42,9 @@ Settings live in `~/.pi/agent/pi-pr-watch/config.json` (or `$PI_CODING_AGENT_DIR
   "ghUsers": {
     "my-github-handle": "my-github-handle"
   },
+  "listenTokenFiles": {
+    "my-github-handle": "~/.config/pi-pr-watch/listen-tokens/my-github-handle"
+  },
   "events": [
     "com.github.pull_request.review.submitted.v1",
     "com.github.pull_request.comment.created.v1",
@@ -62,6 +65,7 @@ Settings live in `~/.pi/agent/pi-pr-watch/config.json` (or `$PI_CODING_AGENT_DIR
 | `paths` | `[]` | Restrict auto-watch to repositories inside these directories (`~` expanded; linked git worktrees also match via their main checkout). Empty allows any path. |
 | `ghUser` | *(unset)* | `gh` account name passed to `gh auth token --user` so listeners authenticate via per-process `GH_TOKEN` without mutating global `gh auth switch`. |
 | `ghUsers` | `{}` | Per-owner `gh` account overrides (`{ "<owner>": "<gh-account>" }`). Takes precedence over `ghUser`. |
+| `listenTokenFiles` | `{}` | Per-account token files (`{ "<gh-account>": "<path>" }`, `~` expanded) used only by `gh event listen`, for accounts whose own `gh` token is not enabled for Event Streams. Other `gh` calls keep the account's token, and a missing or empty file falls back to it. |
 | `events` | reviews, comments, state, head, conflicts, check suites | CloudEvent types passed to `gh event listen --event`. |
 | `timeout` | `"4h"` | Duration passed to `gh event listen --timeout` (`""` disables `--timeout`). |
 | `wakeOnPassingChecks` | `false` | When `false`, passing/neutral/skipped check suites notify quietly without waking the model; failing check suites always wake. |
