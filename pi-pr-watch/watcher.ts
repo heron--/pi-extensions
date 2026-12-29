@@ -4,7 +4,7 @@
  *
  * All external `gh` invocations are injectable so tests can drive full
  * subscription lifecycles, pre-fetching, self-echo suppression, bounded
- * in-progress review checks, deduplication, debouncing, timeouts, and errors
+ * in-progress review checks, deduplication, debouncing, and errors
  * without spawning real network processes.
  */
 
@@ -37,8 +37,6 @@ import {
 	type ReviewInlineComment,
 } from "./events.ts";
 
-/** Exit status `gh event listen` returns when `--timeout` expires before stopping. */
-export const GH_EVENT_TIMEOUT_EXIT_CODE = 8;
 
 const GH_HELPER_TIMEOUT_MS = 5_000;
 const MAX_SEEN_EVENT_IDS = 500;
@@ -111,7 +109,6 @@ export interface WatcherCallbacks {
 	onEventBatch(pr: PullRequestRef, events: PullRequestEvent[], meta: EventBatchMeta): void;
 	onReviewCompletedClean?(pr: PullRequestRef, snapshot: PullRequestSnapshot): void;
 	onQuietEvent?(pr: PullRequestRef, event: PullRequestEvent, note?: string): void;
-	onTimeout?(pr: PullRequestRef, timeout: string): void;
 	onError?(pr: PullRequestRef, message: string, meta: WatchErrorMeta): void;
 	onEnded?(pr: PullRequestRef): void;
 	onChange?(): void;
@@ -121,7 +118,6 @@ export interface WatchedPrInfo {
 	pr: PullRequestRef;
 	ghUser?: string;
 	events: string[];
-	timeout: string;
 	startedAt: number;
 	attached: boolean;
 	snapshot?: PullRequestSnapshot;
@@ -143,7 +139,6 @@ interface ActiveWatch {
 	/** File holding the token `gh event listen` uses in place of `ghUser`'s token. */
 	listenTokenFile?: string;
 	events: string[];
-	timeout: string;
 	debounceMs: number;
 	wakeOnPassingChecks: boolean;
 	reviewCheckIntervalMs: number;
@@ -389,8 +384,8 @@ function defaultLookupPrUrl(cwd: string, selector: string | undefined, env: Node
 }
 
 /** Build the `gh event listen` argv for one subscription. */
-export function buildListenArgs(pr: PullRequestRef, events: readonly string[], timeout: string): string[] {
-	const args = [
+export function buildListenArgs(pr: PullRequestRef, events: readonly string[]): string[] {
+	return [
 		"event",
 		"listen",
 		"--resource",
@@ -399,8 +394,6 @@ export function buildListenArgs(pr: PullRequestRef, events: readonly string[], t
 		"--event",
 		events.join(","),
 	];
-	if (timeout) args.push("--timeout", timeout);
-	return args;
 }
 
 function canonicalKey(url: string): string {
@@ -457,7 +450,6 @@ export class PrWatchManager {
 			pr: watch.pr,
 			ghUser: watch.ghUser,
 			events: [...watch.events],
-			timeout: watch.timeout,
 			startedAt: watch.startedAt,
 			attached: watch.attached,
 			snapshot: watch.snapshot,
@@ -623,7 +615,6 @@ export class PrWatchManager {
 			ghUser,
 			listenTokenFile: resolveListenTokenFile(config, ghUser),
 			events: [...config.events],
-			timeout: config.timeout,
 			debounceMs: config.debounceMs,
 			wakeOnPassingChecks: config.wakeOnPassingChecks,
 			reviewCheckIntervalMs: config.reviewCheckIntervalMs,
@@ -907,7 +898,7 @@ export class PrWatchManager {
 			}
 		}
 
-		const args = buildListenArgs(watch.pr, watch.events, watch.timeout);
+		const args = buildListenArgs(watch.pr, watch.events);
 		let child: ListenerProcess;
 		try {
 			child = this.spawnListener(args, listenEnv);
@@ -985,9 +976,7 @@ export class PrWatchManager {
 				this.active.delete(watch.key);
 				this.callbacks.onChange?.();
 			}
-			if (code === GH_EVENT_TIMEOUT_EXIT_CODE) {
-				this.callbacks.onTimeout?.(watch.pr, watch.timeout);
-			} else if (code === 0) {
+			if (code === 0) {
 				this.callbacks.onEnded?.(watch.pr);
 			} else {
 				const message = summarizeStderr(watch.stderrLines, code, signal);

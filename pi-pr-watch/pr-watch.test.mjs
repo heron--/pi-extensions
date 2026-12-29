@@ -11,7 +11,6 @@ import { testTheme } from "../lib/test-theme.mjs";
 import {
 	DEFAULT_AUTO_WATCH,
 	DEFAULT_EVENTS,
-	DEFAULT_TIMEOUT,
 	DEFAULT_WAKE_ON_PASSING_CHECKS,
 	defaultConfig,
 	findMainRepoRoot,
@@ -53,7 +52,7 @@ import {
 	prWatchStatusText,
 	renderPrEventCard,
 } from "./index.ts";
-import { GH_EVENT_TIMEOUT_EXIT_CODE, buildListenArgs } from "./watcher.ts";
+import { buildListenArgs } from "./watcher.ts";
 
 const PR_ICON = String.fromCodePoint(0xf407);
 
@@ -166,7 +165,6 @@ test("package.json setting defaults match code defaults", () => {
 	const manifest = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 	const byKey = new Map(manifest.settings.map((entry) => [entry.key, entry.default]));
 	assert.equal(byKey.get("autoWatch"), DEFAULT_AUTO_WATCH);
-	assert.equal(byKey.get("timeout"), DEFAULT_TIMEOUT);
 	assert.equal(byKey.get("wakeOnPassingChecks"), DEFAULT_WAKE_ON_PASSING_CHECKS);
 });
 
@@ -178,7 +176,6 @@ test("config parsing validates fields, expands home paths, and resolves gh users
 			paths: ["~/Projects/personal", "/tmp/extra"],
 			ghUser: "alice-default",
 			ghUsers: { Bob: "bob-work" },
-			timeout: "2h30m",
 			wakeOnPassingChecks: true,
 			debounceMs: 500,
 		},
@@ -189,19 +186,16 @@ test("config parsing validates fields, expands home paths, and resolves gh users
 	assert.deepEqual(config.paths, ["/Users/tester/Projects/personal", "/tmp/extra"]);
 	assert.equal(resolveGhUser(config, "ALICE"), "alice-default");
 	assert.equal(resolveGhUser(config, "bob"), "bob-work");
-	assert.equal(config.timeout, "2h30m");
 	assert.equal(config.wakeOnPassingChecks, true);
 	assert.equal(config.debounceMs, 500);
 
 	const invalid = parsePrWatchConfig({
 		autoWatch: "yes",
 		owners: [""],
-		timeout: "forever",
 		debounceMs: -1,
 	});
-	assert.equal(invalid.problems.length, 4);
+	assert.equal(invalid.problems.length, 3);
 	assert.equal(invalid.config.autoWatch, DEFAULT_AUTO_WATCH);
-	assert.equal(invalid.config.timeout, DEFAULT_TIMEOUT);
 });
 
 test("listenTokenFiles expands paths, matches gh accounts case-insensitively, and rejects bad entries", () => {
@@ -587,7 +581,6 @@ test("auto-subscribes on gh pr create in scope, passes per-owner GH_TOKEN, and i
 		config: {
 			owners: ["alice"],
 			ghUsers: { alice: "alice-personal" },
-			timeout: "3h",
 		},
 	});
 	t.after(h.cleanup);
@@ -671,8 +664,8 @@ test("one bash command that opens two PRs watches both and notes each in the too
 	assert.deepEqual(
 		h.spawned.map((entry) => entry.args),
 		[
-			buildListenArgs(makePullRequestRef("alice", "one", 79), DEFAULT_EVENTS, DEFAULT_TIMEOUT),
-			buildListenArgs(makePullRequestRef("alice", "two", 53), DEFAULT_EVENTS, DEFAULT_TIMEOUT),
+			buildListenArgs(makePullRequestRef("alice", "one", 79), DEFAULT_EVENTS),
+			buildListenArgs(makePullRequestRef("alice", "two", 53), DEFAULT_EVENTS),
 		],
 	);
 	assert.equal(result.content.length, 3);
@@ -749,22 +742,27 @@ test("state.changed keeps watching when open, stops automatically when merged", 
 	assert.equal(h.statuses.get(STATUS_ID), undefined);
 });
 
-test("timeout exit code 8 and missing event subcommand report clear notifications", async (t) => {
+test("listeners run until stopped, with no --timeout even when a stale config sets one", async (t) => {
 	const h = createHarness({ config: { timeout: "30m" } });
 	t.after(h.cleanup);
 
 	await h.emit("session_start");
 	await h.command("watch-pr", "https://github.com/alice/demo/pull/5");
 	await flushMicrotasks();
-	h.spawned[0].child.close(GH_EVENT_TIMEOUT_EXIT_CODE);
-	await flushMicrotasks();
-	assert.match(h.notifications.at(-1).message, /timed out|timeout \(30m\)/i);
-	assert.equal(h.statuses.get(STATUS_ID), undefined);
+	assert.equal(h.spawned.length, 1);
+	assert.ok(h.spawned[0].args.includes("--follow"));
+	assert.ok(!h.spawned[0].args.includes("--timeout"));
+});
 
+test("missing event subcommand and Event Streams access errors report clear notifications", async (t) => {
+	const h = createHarness();
+	t.after(h.cleanup);
+
+	await h.emit("session_start");
 	await h.command("watch-pr", "https://github.com/alice/demo/pull/6");
 	await flushMicrotasks();
-	h.spawned[1].child.stderr.write('unknown command "event" for "gh"\n');
-	h.spawned[1].child.close(1);
+	h.spawned[0].child.stderr.write('unknown command "event" for "gh"\n');
+	h.spawned[0].child.close(1);
 	await flushMicrotasks();
 	// Lack of Event Streams support falls back to linked #6 in mdLink blue.
 	const pr6 = makePullRequestRef("alice", "demo", 6);
@@ -776,8 +774,8 @@ test("timeout exit code 8 and missing event subcommand report clear notification
 	// 403 account without Event Streams access also falls back to linked #N.
 	await h.command("watch-pr", "https://github.com/alice/demo/pull/7");
 	await flushMicrotasks();
-	h.spawned[2].child.stderr.write("HTTP 403: Resource not accessible by integration (event subscriptions not enabled)\n");
-	h.spawned[2].child.close(1);
+	h.spawned[1].child.stderr.write("HTTP 403: Resource not accessible by integration (event subscriptions not enabled)\n");
+	h.spawned[1].child.close(1);
 	await flushMicrotasks();
 	const pr7 = makePullRequestRef("alice", "demo", 7);
 	assert.equal(h.statuses.get(STATUS_ID), `<mdLink>${formatPrLink(pr6, "#6")} ${formatPrLink(pr7, "#7")}`);
@@ -1067,7 +1065,7 @@ test("plain icon mode keeps Nerd Font glyphs out of status text", (t) => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	const sample = [{ pr: makePullRequestRef("alice", "demo", 42), events: [], timeout: "4h", startedAt: 0, attached: true }];
+	const sample = [{ pr: makePullRequestRef("alice", "demo", 42), events: [], startedAt: 0, attached: true }];
 	const iconCfg = join(dir, "config.json");
 	writeFileSync(iconCfg, JSON.stringify({ icons: "plain" }));
 	refreshIcons(iconCfg, {});

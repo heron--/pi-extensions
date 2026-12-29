@@ -11,7 +11,6 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const DEFAULT_AUTO_WATCH = true;
-export const DEFAULT_TIMEOUT = "4h";
 export const DEFAULT_WAKE_ON_PASSING_CHECKS = false;
 export const DEFAULT_DEBOUNCE_MS = 1_500;
 export const DEFAULT_REVIEW_CHECK_INTERVAL_MS = 30_000;
@@ -25,8 +24,6 @@ export const DEFAULT_EVENTS = [
 	"com.github.pull_request.merge_conflict.v1",
 	"com.github.pull_request.check_suite.status.changed.v1",
 ] as const;
-
-const DURATION_PATTERN = /^(?:\d+|\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+$/;
 
 export interface PrWatchConfig {
 	autoWatch: boolean;
@@ -46,8 +43,6 @@ export interface PrWatchConfig {
 	listenTokenFiles: Record<string, string>;
 	/** CloudEvent types subscribed via `gh event listen --event`. */
 	events: string[];
-	/** Duration passed to `gh event listen --timeout`, or empty string to omit `--timeout`. */
-	timeout: string;
 	/** Whether passing, neutral, or skipped check_suite events trigger a turn. */
 	wakeOnPassingChecks: boolean;
 	/** Coalesce events arriving within this window (ms) into one message. */
@@ -67,7 +62,6 @@ export function defaultConfig(): PrWatchConfig {
 		ghUsers: {},
 		listenTokenFiles: {},
 		events: [...DEFAULT_EVENTS],
-		timeout: DEFAULT_TIMEOUT,
 		wakeOnPassingChecks: DEFAULT_WAKE_ON_PASSING_CHECKS,
 		debounceMs: DEFAULT_DEBOUNCE_MS,
 		reviewCheckIntervalMs: DEFAULT_REVIEW_CHECK_INTERVAL_MS,
@@ -95,10 +89,6 @@ export function expandHome(input: string, home: string = homedir()): string {
 	if (input === "~") return home;
 	if (input.startsWith("~/")) return join(home, input.slice(2));
 	return input;
-}
-
-export function isValidDuration(value: string): boolean {
-	return DURATION_PATTERN.test(value.trim());
 }
 
 function stringList(value: unknown, field: string, problems: string[]): string[] | undefined {
@@ -166,14 +156,6 @@ export function parsePrWatchConfig(raw: unknown, home: string = homedir()): { co
 	const events = stringList(raw.events, "events", problems);
 	if (events && events.length > 0) config.events = [...new Set(events)];
 	else if (events && events.length === 0) problems.push('"events" must list at least one event type');
-
-	if (raw.timeout !== undefined) {
-		if (typeof raw.timeout === "string" && (raw.timeout.trim() === "" || isValidDuration(raw.timeout))) {
-			config.timeout = raw.timeout.trim();
-		} else {
-			problems.push('"timeout" must be a valid gh duration such as "30m" or "4h" (or "" to disable)');
-		}
-	}
 
 	if (raw.wakeOnPassingChecks !== undefined) {
 		if (typeof raw.wakeOnPassingChecks === "boolean") config.wakeOnPassingChecks = raw.wakeOnPassingChecks;

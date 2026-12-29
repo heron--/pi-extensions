@@ -563,11 +563,6 @@ export function createPrWatchExtension(options: CreatePrWatchOptions = {}): (pi:
 				onQuietEvent(pr, event, note) {
 					notify(`${pr.short}: ${note ?? describeEvent(event)}`, "info");
 				},
-				onTimeout(pr, timeout) {
-					autoSubscribed.delete(pr.url.toLowerCase());
-					persistState();
-					notify(`Stopped watching ${pr.short} after timeout (${timeout}). Use /watch-pr to resume.`, "info");
-				},
 				onError(pr, message, meta) {
 					const key = pr.url.toLowerCase();
 					const wasAuto = autoSubscribed.delete(key);
